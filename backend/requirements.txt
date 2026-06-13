@@ -1,0 +1,30 @@
+# Core
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+pydantic-settings==2.9.1
+sse-starlette==2.2.1
+
+# Database
+sqlalchemy[asyncio]==2.0.40
+asyncpg==0.30.0
+alembic==1.15.2
+
+# Redis
+redis==5.3.0
+
+# AI / Embeddings
+anthropic==0.52.0
+openai==1.82.0
+pinecone==6.0.2
+
+# HTTP
+httpx==0.28.1
+
+# Markdown rendering for report exports
+markdown==3.7
+
+# Testing
+pytest==8.3.5
+pytest-asyncio==0.26.0
+pytest-httpx==0.35.0
+aiosqlite==0.21.0

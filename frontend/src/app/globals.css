@@ -1,0 +1,243 @@
+/*
+  STARGRAPH — Celestial Cartography theme.
+  Color tokens are HSL components (no hsl(), no commas) so Tailwind's
+  `hsl(var(--token))` wrapper composes cleanly with opacity modifiers.
+*/
+
+:root {
+  /* Surfaces */
+  --background: 225 18% 7%;        /* deep night */
+  --foreground: 42 50% 89%;        /* paper cream */
+  --card: 225 19% 11%;             /* elevated surface */
+  --card-foreground: 42 50% 89%;
+  --popover: 225 19% 11%;
+  --popover-foreground: 42 50% 89%;
+
+  /* Primary = sodium-lamp amber (the observatory) */
+  --primary: 40 71% 69%;
+  --primary-foreground: 225 18% 7%;
+
+  /* Secondary = slightly elevated charcoal */
+  --secondary: 225 17% 18%;
+  --secondary-foreground: 42 50% 89%;
+
+  /* Muted text */
+  --muted: 225 17% 14%;
+  --muted-foreground: 220 8% 64%;
+
+  /* Accent = celestial blue */
+  --accent: 211 28% 62%;
+  --accent-foreground: 225 18% 7%;
+
+  /* Status */
+  --destructive: 5 53% 63%;
+  --destructive-foreground: 42 50% 89%;
+  --success: 91 36% 64%;
+  --success-foreground: 225 18% 7%;
+
+  /* Form / borders */
+  --border: 225 17% 18%;
+  --input: 225 17% 18%;
+  --ring: 40 71% 69%;
+
+  /* Named accents reused across components */
+  --amber: 40 71% 69%;
+  --celestial: 211 28% 62%;
+  --paper: 42 50% 89%;
+  --ink: 225 18% 7%;
+
+  --radius: 0.25rem; /* sharper than default — editorial */
+}
+
+/* Daytime cartography — same vocabulary, light surfaces, deeper accents. */
+.light {
+  --background: 42 38% 95%;          /* warm vellum */
+  --foreground: 225 25% 12%;         /* deep ink */
+  --card: 0 0% 100%;
+  --card-foreground: 225 25% 12%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 225 25% 12%;
+
+  --primary: 32 65% 45%;             /* burnt amber */
+  --primary-foreground: 42 38% 95%;
+
+  --secondary: 42 25% 90%;
+  --secondary-foreground: 225 25% 12%;
+
+  --muted: 42 25% 92%;
+  --muted-foreground: 225 12% 38%;
+
+  --accent: 211 38% 38%;             /* deep celestial */
+  --accent-foreground: 42 38% 95%;
+
+  --destructive: 5 65% 45%;
+  --destructive-foreground: 42 38% 95%;
+  --success: 91 38% 35%;
+  --success-foreground: 42 38% 95%;
+
+  --border: 225 12% 86%;
+  --input: 225 12% 86%;
+  --ring: 32 65% 45%;
+
+  --amber: 32 65% 45%;
+  --celestial: 211 38% 38%;
+  --paper: 225 25% 12%;
+  --ink: 42 38% 95%;
+}
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    font-feature-settings: "ss01", "ss02", "cv11", "tnum" 0;
+    background-image:
+      radial-gradient(ellipse at 22% 8%, hsl(40 71% 69% / 0.05), transparent 55%),
+      radial-gradient(ellipse at 80% 92%, hsl(211 28% 62% / 0.05), transparent 60%);
+    background-attachment: fixed;
+  }
+
+  ::selection {
+    background: hsl(var(--amber) / 0.35);
+    color: hsl(var(--foreground));
+  }
+
+  /* Subtle scrollbar styling */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: hsl(var(--border));
+    border-radius: 6px;
+    border: 2px solid hsl(var(--background));
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted));
+  }
+}
+
+@layer components {
+  /* Editorial header rule used across page-header and section dividers. */
+  .rule-line {
+    background-image: linear-gradient(
+      to right,
+      hsl(var(--foreground) / 0.18),
+      hsl(var(--foreground) / 0.06) 50%,
+      transparent
+    );
+    height: 1px;
+    width: 100%;
+  }
+
+  /* Tabular numeric figures — use for stats, IDs, timestamps */
+  .tabular {
+    font-variant-numeric: tabular-nums lining-nums;
+    font-feature-settings: "tnum", "lnum";
+  }
+
+  /* All-caps tracked eyebrow text (folio numbers, section markers) */
+  .eyebrow {
+    text-transform: uppercase;
+    letter-spacing: 0.22em;
+    font-size: 0.6875rem;
+    font-weight: 500;
+  }
+
+  /* Twinkling star decorator */
+  .star-dot {
+    @apply inline-block h-1 w-1 rounded-full bg-amber;
+    animation: twinkle 2.4s ease-in-out infinite;
+  }
+
+  /* Prose styling for chat & report markdown content */
+  .prose-celestial {
+    @apply text-foreground/90;
+    font-family: var(--font-serif), Georgia, serif;
+    line-height: 1.7;
+  }
+  .prose-celestial h1,
+  .prose-celestial h2,
+  .prose-celestial h3 {
+    font-family: var(--font-display), Georgia, serif;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: hsl(var(--foreground));
+    margin-top: 2em;
+    margin-bottom: 0.6em;
+  }
+  .prose-celestial h1 {
+    font-size: 2rem;
+    font-style: italic;
+  }
+  .prose-celestial h2 {
+    font-size: 1.4rem;
+  }
+  .prose-celestial h3 {
+    font-size: 1.1rem;
+  }
+  .prose-celestial p {
+    margin: 0 0 1em;
+  }
+  .prose-celestial code {
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+    background: hsl(var(--muted));
+    padding: 0.1em 0.35em;
+    border-radius: 3px;
+  }
+  .prose-celestial pre {
+    background: hsl(var(--card));
+    border: 1px solid hsl(var(--border));
+    border-radius: 4px;
+    padding: 1em;
+    overflow-x: auto;
+    font-size: 0.85em;
+  }
+  .prose-celestial pre code {
+    background: transparent;
+    padding: 0;
+  }
+  .prose-celestial a {
+    color: hsl(var(--celestial));
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+  }
+  .prose-celestial ul,
+  .prose-celestial ol {
+    margin: 0 0 1em 1.4em;
+  }
+  .prose-celestial li {
+    margin: 0.3em 0;
+  }
+  .prose-celestial blockquote {
+    border-left: 2px solid hsl(var(--amber));
+    padding-left: 1em;
+    margin: 1em 0;
+    font-style: italic;
+    color: hsl(var(--muted-foreground));
+  }
+  .prose-celestial strong {
+    color: hsl(var(--amber));
+    font-weight: 600;
+  }
+  .prose-celestial hr {
+    border: none;
+    border-top: 1px solid hsl(var(--border));
+    margin: 2em 0;
+  }
+}
