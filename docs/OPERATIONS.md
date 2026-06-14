@@ -38,41 +38,41 @@ the ping should return `ok`. From there you can:
 
 - **Export the catalogue** — writes every repo to `Stargraph/Repos/owner__name.md`
   with frontmatter and wikilinks to related repos.
-- **Sync annotations** — indexes any notes you've created under
+- **Sync annotations** — manual trigger that indexes any notes you've created under
   `Stargraph/Notes/` into Pinecone (namespace `obsidian`) so the chat can cite
   them.
 
-The chat now retrieves with re-ranking enabled, so annotations win out over
-raw vector similarity when they're more relevant.
+**Automatic annotation pull during ingestion.** As of the latest release, the
+worker pulls the `## Notes` section of each repo's Obsidian note automatically
+after processing the repo. `IngestionOrchestrator._index_obsidian_annotations`
+runs whenever `obsidian.enabled` (token or vault path set) and writes to the
+`obsidian` namespace with id `obsidian:annotation:{repo.id}`. You no longer
+need to remember to hit `POST /api/obsidian/sync-notes` — running a normal
+incremental sync picks up your latest annotations.
+
+The chat retrieves with re-ranking enabled by default (toggle it off in the
+Discourse header for raw vector search), so annotations win out over raw
+vector similarity when they're more relevant.
 
 ---
 
 ## 2 · Sentry (error monitoring)
 
-The code reads `SENTRY_DSN` from `.env` but does not initialize Sentry by
-default. To enable:
+**Already implemented out-of-the-box.** `sentry-sdk[fastapi]==2.18.0` is in
+`requirements.txt`, and `configure_sentry()` runs in the FastAPI lifespan with
+`FastApiIntegration` + `LoggingIntegration` wired up. You only need to set the
+DSN — no `main.py` patching required.
 
 ### 2.1 Backend
 
-```bash
-pip install sentry-sdk[fastapi]
+Add to `backend/.env`:
+
+```env
+SENTRY_DSN=https://<key>@o123456.ingest.sentry.io/789
 ```
 
-Add to `app/main.py` just before the FastAPI instance is built:
-
-```python
-import sentry_sdk
-from sentry_sdk.integrations.fastapi import FastApiIntegration
-
-settings = get_settings()
-if settings.sentry_dsn:
-    sentry_sdk.init(
-        dsn=settings.sentry_dsn,
-        integrations=[FastApiIntegration()],
-        traces_sample_rate=0.1,
-        send_default_pii=False,
-    )
-```
+Restart uvicorn (or `docker compose restart backend`). If the variable is
+empty, `configure_sentry()` is a no-op — leaving it unset in dev is fine.
 
 ### 2.2 Frontend
 
@@ -82,7 +82,9 @@ npx @sentry/wizard@latest -i nextjs
 ```
 
 Follow the prompts; the wizard writes `sentry.client.config.ts` and
-`sentry.server.config.ts`. Add `NEXT_PUBLIC_SENTRY_DSN` to `.env.local`.
+`sentry.server.config.ts`. Add `NEXT_PUBLIC_SENTRY_DSN` to `.env.local`. The
+frontend wizard is not pre-installed because it depends on your Next version
+and deployment target.
 
 ---
 

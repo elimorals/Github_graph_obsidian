@@ -18,20 +18,37 @@ import redis.asyncio as redis
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 from pinecone import Pinecone
-from sqlalchemy import select
+from sqlalchemy import select, update
+from urllib.parse import urlparse
 
 from app.config import get_settings
 from app.core.cache import RedisCache
 from app.core.embeddings import EmbeddingsClient
 from app.core.llm import LLMClient
+from app.core.obsidian import ObsidianClient
 from app.core.rate_limiter import with_retry
 from app.core.vector_store import VectorStoreClient
 from app.models.database import create_session_factory
 from app.models.schemas import Repo, RepoProfile, RepoRelation, SyncLog
+from app.services.obsidian_service import (
+    OBSIDIAN_NAMESPACE,
+    ObsidianService,
+)
 from app.worker.content_extractor import ContentExtractor
 from app.worker.embedding_generator import EmbeddingGenerator
 from app.worker.github_fetcher import GitHubFetcher
 from app.worker.relation_builder import RelationBuilder
+
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+
+
+def _should_verify_tls(url: str) -> bool:
+    try:
+        host = urlparse(url).hostname or ""
+    except Exception:
+        return True
+    return host.lower() not in _LOOPBACK_HOSTS
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +94,19 @@ class IngestionOrchestrator:
             self.llm, self.vector_store, self.embeddings
         )
 
+        # Optional Obsidian client for pull_annotations during ingestion
+        self.obsidian_http = httpx.AsyncClient(
+            timeout=10.0,
+            verify=_should_verify_tls(self.settings.obsidian_api_url),
+        )
+        self.obsidian = ObsidianClient(
+            vault_path=self.settings.obsidian_vault_path,
+            api_url=self.settings.obsidian_api_url,
+            api_token=self.settings.obsidian_api_token,
+            http_client=self.obsidian_http,
+            root_folder=self.settings.obsidian_root_folder,
+        )
+
     async def _report(self, **kwargs) -> None:
         """Push a snapshot of progress to Redis so the /sync page can poll it."""
         try:
@@ -87,7 +117,23 @@ class IngestionOrchestrator:
             # Never let progress reporting break the pipeline.
             logger.exception("Failed to write sync progress to Redis")
 
-    async def run_sync(self, incremental: bool = True) -> None:
+    async def _check_cancel(self) -> bool:
+        try:
+            return await self.cache.sync_cancel_requested()
+        except Exception:
+            return False
+
+    async def run_sync(
+        self,
+        incremental: bool = True,
+        reconcile_removed: bool = False,
+    ) -> None:
+        # Clear any stale cancel flag from a previous aborted run.
+        try:
+            await self.cache.clear_sync_cancel()
+        except Exception:
+            pass
+
         await self._report(
             status="starting",
             processed=0,
@@ -147,6 +193,11 @@ class IngestionOrchestrator:
                     repos_updated=log.repos_updated,
                 )
 
+                # ---------- Optional: reconcile unstarred repos (gap 9) ----------
+                if reconcile_removed and not incremental:
+                    removed_count = await self._reconcile_removed(session, log)
+                    await self._report(repos_removed=removed_count)
+
                 # ---------- Phase 2: enrich pending repos ----------
                 stmt = select(Repo).where(Repo.sync_status == "pending")
                 pending_repos = (await session.execute(stmt)).scalars().all()
@@ -158,6 +209,17 @@ class IngestionOrchestrator:
 
                 processed_ok: list[Repo] = []
                 for i, repo in enumerate(pending_repos):
+                    if await self._check_cancel():
+                        logger.warning("Sync cancelled by user request at repo %s", i)
+                        log.status = "cancelled"
+                        log.error_message = "Cancelled by user"
+                        log.finished_at = datetime.now(timezone.utc)
+                        await session.commit()
+                        await self._report(
+                            status="cancelled", processed=i, total=total
+                        )
+                        return
+
                     await self._report(
                         processed=i,
                         total=total,
@@ -196,6 +258,16 @@ class IngestionOrchestrator:
                 await self._report(status="relating")
 
                 for i, repo in enumerate(processed_ok):
+                    if await self._check_cancel():
+                        logger.warning(
+                            "Sync cancelled by user request during relation phase at %s", i
+                        )
+                        log.status = "cancelled"
+                        log.finished_at = datetime.now(timezone.utc)
+                        await session.commit()
+                        await self._report(status="cancelled")
+                        return
+
                     await self._report(
                         relating_index=i,
                         relating_total=len(processed_ok),
@@ -287,6 +359,82 @@ class IngestionOrchestrator:
         repo.last_synced_at = datetime.now(timezone.utc)
         await session.commit()
 
+        # Best-effort: pull user annotations from Obsidian and embed them so
+        # the chat can cite them (gap 10). Never block the pipeline on failure.
+        if self.obsidian.enabled:
+            try:
+                await self._index_obsidian_annotations(repo)
+            except Exception as e:
+                logger.debug(
+                    "Could not pull/index Obsidian annotations for %s: %s",
+                    repo.full_name,
+                    e,
+                )
+
+    async def _index_obsidian_annotations(self, repo: Repo) -> None:
+        service = ObsidianService(
+            db=None,  # not used by pull_annotations
+            client=self.obsidian,
+            embeddings=self.embeddings,
+            vector_store=self.vector_store,
+        )
+        notes = await service.pull_annotations(repo.full_name)
+        if not notes:
+            return
+        text = notes[:8000]
+        vector = (await self.embeddings.generate([text]))[0]
+        await asyncio.to_thread(
+            self.vector_store.upsert,
+            vectors=[
+                {
+                    "id": f"obsidian:annotation:{repo.id}",
+                    "values": vector,
+                    "metadata": {
+                        "source": "obsidian",
+                        "kind": "annotation",
+                        "repo_id": str(repo.id),
+                        "full_name": repo.full_name,
+                    },
+                }
+            ],
+            namespace=OBSIDIAN_NAMESPACE,
+        )
+        logger.info("Indexed Obsidian annotation for %s (%d chars)", repo.full_name, len(text))
+
+    async def _reconcile_removed(self, session, log: SyncLog) -> int:
+        """Mark repos that are no longer starred as removed=True.
+
+        Compares the current GitHub stars page-by-page against the DB. Only
+        called on full re-sync with reconcile_removed=True.
+        """
+        try:
+            current_ids: set[int] = set()
+            async for item in self.fetcher.fetch_starred_repos():
+                current_ids.add(item["github_id"])
+
+            if not current_ids:
+                logger.warning("Reconcile aborted: GitHub returned no stars")
+                return 0
+
+            stmt = select(Repo.github_id).where(Repo.removed.is_(False))
+            db_ids = set((await session.execute(stmt)).scalars().all())
+            unstarred = db_ids - current_ids
+            if not unstarred:
+                return 0
+
+            await session.execute(
+                update(Repo)
+                .where(Repo.github_id.in_(unstarred))
+                .values(removed=True)
+            )
+            log.repos_removed = len(unstarred)
+            await session.commit()
+            logger.info("Reconcile: marked %d repos as removed", len(unstarred))
+            return len(unstarred)
+        except Exception as e:
+            logger.exception("Reconcile failed: %s", e)
+            return 0
+
     async def _build_relations_for(self, session, repo: Repo) -> None:
         """Discover and persist relations for a single repo."""
         stmt = select(RepoProfile).where(RepoProfile.repo_id == repo.id)
@@ -319,10 +467,11 @@ class IngestionOrchestrator:
         await session.commit()
 
     async def _close(self) -> None:
-        try:
-            await self.http_client.aclose()
-        except Exception:
-            pass
+        for client in (self.http_client, self.obsidian_http):
+            try:
+                await client.aclose()
+            except Exception:
+                pass
         try:
             await self.cache.close()
         except Exception:

@@ -190,7 +190,7 @@ Para más detalle ver [`FRONTEND.md`](FRONTEND.md).
 7. llm.stream() → async generator de chunks
 8. SSE response (sse_starlette EventSourceResponse)
 9. Frontend lee con fetch+getReader, append a store
-10. Al final: cache.append_to_conversation × 2 (user + assistant)
+10. Al final: **persistencia dual** — `ChatService` escribe los dos mensajes en Postgres (`conversations` + `conversation_messages`) **y** cachea en Redis con TTL 24h. Un flush de Redis ya no pierde historial porque la DB es source-of-truth; Redis solo acelera el read del último turno.
 ```
 
 ### 3.3 Flujo de reports
@@ -297,6 +297,31 @@ Por qué soportar tanto Local REST API como filesystem:
 - **FS solo**: las notas no aparecen vivas en Obsidian hasta que reabras.
 - **Ambos con fallback**: si Obsidian está abierto, vives la magia; si no, exportas al disco igual.
 
+### 4.10 Prompt caching de Anthropic
+
+Cada `complete()` / `stream()` que envíe un system prompt >= 4096 chars lo envuelve automáticamente con `cache_control: {type: "ephemeral"}`. Anthropic deja cachear hasta 5 minutos el prefijo del system, lo que en chat conversacional (donde el system describe la persona + instrucciones + few-shot) significa **~90% de ahorro de input tokens** en turnos repetidos.
+
+Implementado en `LLMClient`:
+- Wrapping transparente: el caller no cambia
+- Stats acumulados en `llm._cache_stats` (`cache_creation_input_tokens`, `cache_read_input_tokens`, `input_tokens`)
+- Método público `llm.cache_stats()` para inspección + dashboards futuros
+
+Combina bien con timeouts explícitos (`asyncio.wait_for`) en cada call: 60s classify, 30s complete, 180s stream, 30s embeddings. Cualquier llamada que se quede colgada por un SDK indolente revienta predecible.
+
+### 4.11 Pull annotations from Obsidian (cierra el loop)
+
+Antes era opcional + manual (`POST /api/obsidian/sync-notes`). Ahora, después de procesar cada repo en el worker, `IngestionOrchestrator._index_obsidian_annotations(repo)` llama a `ObsidianService.pull_annotations`, lee la sección `## Notes` de la nota correspondiente y embebe ese texto al namespace `obsidian` con id `obsidian:annotation:{repo.id}`.
+
+Solo se ejecuta si `obsidian.enabled` (es decir, si hay `OBSIDIAN_API_TOKEN` o `OBSIDIAN_VAULT_PATH`). Esto cierra el loop bidireccional sin que el usuario tenga que recordar disparar nada: lo que escribes en Obsidian aparece en el chat la próxima vez que corres `/api/sync/trigger`.
+
+### 4.12 Cancel sync en curso
+
+El worker chequea una flag Redis `sync:cancel` entre repos. Si está `true`, `IngestionOrchestrator._check_cancel()` marca el `SyncLog` con `status='cancelled'` y sale limpio (sin abortar el repo en curso a medias). El endpoint `POST /api/sync/cancel` lo dispara, y la UI muestra un botón "Cancel ✕" cuando `isRunning`.
+
+### 4.13 Cleanup de repos desestrellados
+
+Cuando desestrellás un repo en GitHub, la API ya no lo devuelve, pero seguía vivo en tu catálogo. `IngestionOrchestrator._reconcile_removed()` compara el set de starred actuales contra la DB, marca los faltantes con `removed=True` (los services ya filtran por `removed=False`). Se activa con `reconcile_removed=True` en `run_sync()`, vía CLI flag `--reconcile`, o query param `?reconcile_removed=true` en el trigger.
+
 ---
 
 ## 5 · Modelo de seguridad
@@ -305,6 +330,10 @@ Por qué soportar tanto Local REST API como filesystem:
 - **API keys** solo en `.env`, nunca en código
 - **Logger** silencia httpx/anthropic/openai en INFO para no filtrar tokens
 - **TLS verification** ON por default. Solo OFF para hosts loopback (sin MITM surface)
+- **Rate limit por IP** vía `slowapi` (`app/core/rate_limit_api.py`): chat 30/min, query 60/min, suggest 10/min, generate report 5/min, sync trigger 5/min, list repos 120/min, default 200/min
+- **Body size limits** vía Pydantic `Field(max_length=)`: chat message 4000 chars, query 1000, suggest goal 500, repo_ids min 1 max 50, focus_areas hasta 10 × 200 chars
+- **Sentry** out-of-the-box: si `SENTRY_DSN` está set, `configure_sentry()` inicializa `FastApiIntegration` + `LoggingIntegration` (no requiere cambios manuales en `main.py`)
+- **Validación de Pinecone dims al boot**: el lifespan llama `validate_pinecone_dims()` y loguea ERROR si la dimensión del index no matchea `settings.embedding_dimensions` (no crashea — solo avisa antes de que algo salga raro)
 - **No hay autenticación de usuarios**: es app single-user local. Si la deployas pública, agrega auth antes
 
 Ver [`DEPLOYMENT.md`](DEPLOYMENT.md#hardening) para producción.

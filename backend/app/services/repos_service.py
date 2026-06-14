@@ -34,6 +34,7 @@ class ReposService:
         search: str | None = None,
         category: str | None = None,
         language: str | None = None,
+        sync_status: str | None = None,
         sort: SortKey = "stars",
         order: SortOrder = "desc",
         limit: int = 50,
@@ -66,6 +67,9 @@ class ReposService:
 
         if category:
             base = base.where(RepoProfile.categories.any(category))
+
+        if sync_status:
+            base = base.where(Repo.sync_status == sync_status)
 
         sort_col = self.SORT_COLUMNS.get(sort, Repo.stars_count)
         sort_expr = sort_col.desc() if order == "desc" else sort_col.asc()
@@ -105,6 +109,43 @@ class ReposService:
             "offset": offset,
             "has_more": offset + len(items) < total,
         }
+
+    async def iter_all_for_export(
+        self,
+        search: str | None = None,
+        category: str | None = None,
+        language: str | None = None,
+    ):
+        """Yield repo dicts for CSV/JSON export, page by page (gap 14)."""
+        offset = 0
+        PAGE = 500
+        while True:
+            page = await self.list_repos(
+                search=search,
+                category=category,
+                language=language,
+                sort="starred",
+                order="desc",
+                limit=PAGE,
+                offset=offset,
+            )
+            items = page["items"]
+            if not items:
+                break
+            for item in items:
+                yield item
+            if not page["has_more"]:
+                break
+            offset += PAGE
+
+    async def mark_for_reprocess(self, repo_id: uuid.UUID) -> bool:
+        """Set sync_status='pending' so the next sync or background task picks it up."""
+        repo = await self.db.get(Repo, repo_id)
+        if repo is None:
+            return False
+        repo.sync_status = "pending"
+        await self.db.commit()
+        return True
 
     async def get_repo(self, repo_id: uuid.UUID) -> dict | None:
         stmt = (

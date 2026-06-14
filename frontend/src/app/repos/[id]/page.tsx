@@ -3,7 +3,8 @@
 import { useEffect, useState, use } from "react";
 import Link from "next/link";
 import { PageHeader } from "@/components/shared/page-header";
-import { getRepoDetail, getNeighbors } from "@/lib/api";
+import { getRepoDetail, getNeighbors, reprocessRepo } from "@/lib/api";
+import { toast } from "@/lib/stores/toast-store";
 import type { RepoDetail, NeighborResult } from "@/types";
 
 interface PageProps {
@@ -15,6 +16,25 @@ export default function RepoDetailPage({ params }: PageProps) {
   const [repo, setRepo] = useState<RepoDetail | null>(null);
   const [neighbors, setNeighbors] = useState<NeighborResult | null>(null);
   const [loading, setLoading] = useState(true);
+  const [reprocessing, setReprocessing] = useState(false);
+
+  const handleReprocess = async () => {
+    setReprocessing(true);
+    try {
+      await reprocessRepo(id);
+      toast.info(
+        "Queued for reprocessing",
+        "Profile and embeddings will refresh in the background.",
+      );
+    } catch (err) {
+      toast.error(
+        "Could not reprocess",
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setReprocessing(false);
+    }
+  };
 
   useEffect(() => {
     getRepoDetail(id)
@@ -67,13 +87,20 @@ export default function RepoDetailPage({ params }: PageProps) {
           owner ? `by ${owner}.` : `Detail record for ${repo.full_name}.`
         }
         actions={
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Link
               href="/repos"
               className="rounded-sm border border-border/60 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground transition-colors hover:border-amber/40 hover:text-amber"
             >
               ← Library
             </Link>
+            <button
+              onClick={handleReprocess}
+              disabled={reprocessing}
+              className="rounded-sm border border-border/60 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground transition-colors hover:border-amber/40 hover:text-amber disabled:opacity-40"
+            >
+              {reprocessing ? "Queuing…" : "Reprocess ↻"}
+            </button>
             <a
               href={`https://github.com/${repo.full_name}`}
               target="_blank"

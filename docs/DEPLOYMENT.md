@@ -294,23 +294,19 @@ CORS_ORIGINS=https://stargraph.tudominio.com
 
 ### 7.4 Rate limiting de la API pública
 
-Para protegerte de scraping/abuse, agrega un middleware. Una opción simple con `slowapi`:
+**Ya implementado out-of-the-box** en `app/core/rate_limit_api.py` con `slowapi`, key = IP del cliente. Cada endpoint lleva su decorador `@api_limiter.limit("X/minute")`. Defaults:
 
-```python
-pip install slowapi
-```
+| Endpoint | Límite |
+|---|---|
+| chat | 30/min |
+| query | 60/min |
+| suggest | 10/min |
+| reports/generate | 5/min |
+| sync/trigger, sync/cancel | 5/min |
+| repos (list) | 120/min |
+| default | 200/min |
 
-```python
-from slowapi import Limiter
-from slowapi.util import get_remote_address
-
-limiter = Limiter(key_func=get_remote_address)
-app.state.limiter = limiter
-
-@router.post("/chat")
-@limiter.limit("30/minute")
-async def chat_endpoint(...): ...
-```
+Body size limits en Pydantic también (chat message 4000, query 1000, suggest goal 500, focus_areas 10×200). Si necesitas ajustar a tu carga real, edita `rate_limit_api.py` y los `Field(max_length=...)` en `app/models/schemas.py`.
 
 ### 7.5 TLS
 
@@ -363,28 +359,17 @@ OpenTelemetry funciona con FastAPI. Ver [docs OTel](https://opentelemetry-python
 
 ### 8.4 Sentry (errores)
 
-Ya tienes `SENTRY_DSN` en `Settings`. Para activarlo:
+**Ya implementado out-of-the-box**. `sentry-sdk[fastapi]==2.18.0` está en `requirements.txt`, y `configure_sentry()` se llama en el lifespan de `app/main.py` con `FastApiIntegration` + `LoggingIntegration` configurados.
 
-```bash
-pip install sentry-sdk[fastapi]
+Para activarlo en prod, solo poné el DSN en `.env`:
+
+```env
+SENTRY_DSN=https://<key>@o123456.ingest.sentry.io/789
 ```
 
-En `app/main.py` antes de construir la app:
-```python
-import sentry_sdk
-from sentry_sdk.integrations.fastapi import FastApiIntegration
+Si la variable está vacía, `configure_sentry()` es no-op — no hay penalty por dejarla unset en desarrollo.
 
-settings = get_settings()
-if settings.sentry_dsn:
-    sentry_sdk.init(
-        dsn=settings.sentry_dsn,
-        integrations=[FastApiIntegration()],
-        traces_sample_rate=0.1,
-        send_default_pii=False,
-    )
-```
-
-Frontend: `npx @sentry/wizard@latest -i nextjs` en `frontend/`.
+Frontend: `npx @sentry/wizard@latest -i nextjs` en `frontend/` (esto no está pre-implementado porque depende de la versión de Next y de cómo desplegues).
 
 ---
 
@@ -476,6 +461,8 @@ Estimación para un usuario con ~2000 repos starred:
 | Backend hosting (Fly free tier) | — | $0–5 |
 | Frontend hosting (Vercel free) | — | $0 |
 | **Total mensual** | $30–55 inicial | **$5–20** |
+
+**Cost-saver activo**: `LLMClient` aplica prompt caching de Anthropic en todo system prompt `>= 4096` chars. En chat conversacional, el segundo turno en adelante ahorra ~90% de input tokens — la diferencia entre $3 y $0.50 al mes en chat intensivo. Stats en `llm.cache_stats()`. Toggle `use_rerank=false` en el body del chat para saltar el rerank Claude y bajar otro escalón cuando la query es muy específica.
 
 ---
 

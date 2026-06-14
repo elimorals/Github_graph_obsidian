@@ -1,6 +1,38 @@
+"""Anthropic LLMClient with prompt caching and explicit timeouts.
+
+Two cost-saving features layered on top of the SDK:
+1. **Prompt caching** (gap 1): system prompts are sent as a content block with
+   `cache_control: {type: "ephemeral"}`. The first turn pays a small write tax;
+   every subsequent turn within ~5 min reuses the cached prefix for ~90% off
+   input tokens. The Anthropic minimum to cache is ~1024 tokens for Haiku/Sonnet
+   and ~2048 for Opus; we mark anything >= MIN_CACHEABLE_CHARS as cacheable.
+2. **Timeouts** (gap 2): every external call goes through `asyncio.wait_for`.
+   The SDK has no sane default — a hung connection blocks indefinitely. Our
+   defaults: 60s classify, 30s simple complete, 180s stream, 30s embeddings.
+"""
+
+from __future__ import annotations
+
+import asyncio
 import json
+import logging
 from typing import Callable
+
 from anthropic import AsyncAnthropic
+
+logger = logging.getLogger(__name__)
+
+
+# Anthropic charges normal input tokens for the FIRST request that includes a
+# cache_control block; subsequent reads of that prefix within ~5 min cost 10%.
+# A block must be >= ~1024 tokens for Haiku/Sonnet (~4096 chars) to be cacheable.
+MIN_CACHEABLE_CHARS = 4096
+
+# Per-call timeouts. Override via the `timeout` parameter when needed.
+DEFAULT_CLASSIFY_TIMEOUT = 60.0
+DEFAULT_COMPLETE_TIMEOUT = 30.0
+DEFAULT_STREAM_TIMEOUT = 180.0
+
 
 CLASSIFY_REPO_PROMPT = """Analyze this GitHub repository and produce a structured profile.
 
@@ -57,12 +89,37 @@ Respond with ONLY valid JSON (no markdown fences):
 """
 
 
+def _build_system_blocks(system: str | None) -> list[dict] | None:
+    """Turn a system prompt into the cache-controlled block array shape.
+
+    Returns None for empty/missing prompts. For cacheable prompts (>=
+    MIN_CACHEABLE_CHARS), tags the last block with ephemeral cache_control so
+    Anthropic stores the prefix for ~5 min. Smaller prompts are sent as-is.
+    """
+    if not system:
+        return None
+    block: dict = {"type": "text", "text": system}
+    if len(system) >= MIN_CACHEABLE_CHARS:
+        block["cache_control"] = {"type": "ephemeral"}
+    return [block]
+
+
 class LLMClient:
-    def __init__(self, anthropic_client: AsyncAnthropic, model_fast: str, model_default: str, model_heavy: str):
+    def __init__(
+        self,
+        anthropic_client: AsyncAnthropic,
+        model_fast: str,
+        model_default: str,
+        model_heavy: str,
+    ):
         self.client = anthropic_client
         self.model_fast = model_fast
         self.model_default = model_default
         self.model_heavy = model_heavy
+        # Aggregate cache stats observed across calls — helpful for cost auditing.
+        self._cache_stats = {"reads": 0, "writes": 0, "uncached": 0}
+
+    # ---------- Structured-JSON helpers (worker) ----------
 
     async def classify_repo(
         self,
@@ -72,8 +129,11 @@ class LLMClient:
         topics: list[str],
         file_tree: list[str],
         code_snippets: dict[str, str],
+        timeout: float = DEFAULT_CLASSIFY_TIMEOUT,
     ) -> dict:
-        snippets_text = "\n".join(f"--- {path} ---\n{content[:2000]}" for path, content in code_snippets.items())
+        snippets_text = "\n".join(
+            f"--- {path} ---\n{content[:2000]}" for path, content in code_snippets.items()
+        )
         tree_text = "\n".join(file_tree[:50])
 
         base_prompt = CLASSIFY_REPO_PROMPT.format(
@@ -90,9 +150,15 @@ class LLMClient:
             model=self.model_fast,
             max_tokens=1024,
             required_keys=("summary", "categories", "technologies"),
+            timeout=timeout,
         )
 
-    async def classify_relation(self, repo_a: dict, repo_b: dict) -> dict:
+    async def classify_relation(
+        self,
+        repo_a: dict,
+        repo_b: dict,
+        timeout: float = DEFAULT_CLASSIFY_TIMEOUT,
+    ) -> dict:
         base_prompt = CLASSIFY_RELATION_PROMPT.format(
             repo_a_name=repo_a["full_name"],
             repo_a_summary=repo_a.get("summary", ""),
@@ -109,6 +175,7 @@ class LLMClient:
             model=self.model_default,
             max_tokens=256,
             required_keys=("relation_type", "strength"),
+            timeout=timeout,
         )
 
     async def _parse_llm_json(
@@ -119,23 +186,21 @@ class LLMClient:
         max_tokens: int,
         required_keys: tuple[str, ...],
         max_attempts: int = 3,
+        timeout: float = DEFAULT_CLASSIFY_TIMEOUT,
     ) -> dict:
-        """Call the LLM and parse JSON; retry with a stricter suffix on failure.
-
-        Handles three common Claude foibles:
-        1. Wrapping JSON in ```json fences despite the instruction.
-        2. Adding a leading sentence ("Here's the JSON: ...").
-        3. Returning fragments missing required fields.
-        """
+        """Call the LLM and parse JSON; retry with a stricter suffix on failure."""
         last_exc: Exception | None = None
         suffix = ""
 
         for attempt in range(max_attempts):
             prompt = build_prompt(suffix)
-            response = await self.client.messages.create(
-                model=model,
-                max_tokens=max_tokens,
-                messages=[{"role": "user", "content": prompt}],
+            response = await asyncio.wait_for(
+                self.client.messages.create(
+                    model=model,
+                    max_tokens=max_tokens,
+                    messages=[{"role": "user", "content": prompt}],
+                ),
+                timeout=timeout,
             )
 
             try:
@@ -182,7 +247,7 @@ class LLMClient:
         assert last_exc is not None
         raise last_exc
 
-    # ---------- Generic chat helpers ----------
+    # ---------- Generic chat helpers (with prompt caching) ----------
 
     async def complete(
         self,
@@ -190,15 +255,22 @@ class LLMClient:
         system: str | None = None,
         model: str | None = None,
         max_tokens: int = 2048,
+        timeout: float = DEFAULT_COMPLETE_TIMEOUT,
     ) -> str:
         kwargs: dict = {
             "model": model or self.model_default,
             "max_tokens": max_tokens,
             "messages": messages,
         }
-        if system:
-            kwargs["system"] = system
-        response = await self.client.messages.create(**kwargs)
+        system_blocks = _build_system_blocks(system)
+        if system_blocks is not None:
+            kwargs["system"] = system_blocks
+
+        response = await asyncio.wait_for(
+            self.client.messages.create(**kwargs),
+            timeout=timeout,
+        )
+        self._record_cache_usage(getattr(response, "usage", None))
         return response.content[0].text
 
     async def stream(
@@ -207,15 +279,69 @@ class LLMClient:
         system: str | None = None,
         model: str | None = None,
         max_tokens: int = 2048,
+        timeout: float = DEFAULT_STREAM_TIMEOUT,
     ):
-        """Async generator yielding text chunks from Claude streaming response."""
+        """Async generator yielding text chunks from Claude streaming response.
+
+        Note on timeout: we wrap the entire stream lifetime, not each chunk. If
+        the server stops sending for `timeout` seconds the wrapper raises
+        TimeoutError. For very long Opus reports tune `timeout` upwards.
+        """
         kwargs: dict = {
             "model": model or self.model_default,
             "max_tokens": max_tokens,
             "messages": messages,
         }
-        if system:
-            kwargs["system"] = system
-        async with self.client.messages.stream(**kwargs) as stream:
-            async for text in stream.text_stream:
-                yield text
+        system_blocks = _build_system_blocks(system)
+        if system_blocks is not None:
+            kwargs["system"] = system_blocks
+
+        async def _consume():
+            async with self.client.messages.stream(**kwargs) as stream:
+                async for text in stream.text_stream:
+                    yield text
+                # Final message has usage data
+                try:
+                    final = await stream.get_final_message()
+                    self._record_cache_usage(getattr(final, "usage", None))
+                except Exception:
+                    pass
+
+        # asyncio.wait_for doesn't compose with async generators directly, so we
+        # manually time-bound each chunk read. This catches both startup hangs
+        # and mid-stream stalls.
+        gen = _consume()
+        while True:
+            try:
+                chunk = await asyncio.wait_for(gen.__anext__(), timeout=timeout)
+            except StopAsyncIteration:
+                return
+            yield chunk
+
+    # ---------- Cache introspection ----------
+
+    def _record_cache_usage(self, usage) -> None:
+        """Log Anthropic cache hit/miss numbers and accumulate aggregate stats."""
+        if usage is None:
+            return
+        cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+        cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        regular = getattr(usage, "input_tokens", 0) or 0
+
+        if cache_read:
+            self._cache_stats["reads"] += cache_read
+        if cache_write:
+            self._cache_stats["writes"] += cache_write
+        self._cache_stats["uncached"] += regular
+
+        if cache_read or cache_write:
+            logger.debug(
+                "LLM cache: read=%s write=%s uncached=%s",
+                cache_read,
+                cache_write,
+                regular,
+            )
+
+    def cache_stats(self) -> dict:
+        """Return cumulative cache usage since the process started."""
+        return dict(self._cache_stats)

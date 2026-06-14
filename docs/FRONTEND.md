@@ -47,7 +47,7 @@ frontend/
 │   ├── lib/
 │   │   ├── api.ts                        # 30+ funciones + SSE parser + adapters
 │   │   ├── utils.ts                      # cn()
-│   │   ├── graph-export.ts               # exportGraphPNG (module-level cy ref)
+│   │   ├── graph-export.ts               # exportGraphPNG + exportGraphSVG (cy.svg() o fallback manual)
 │   │   └── stores/
 │   │       ├── chat-store.ts             # Zustand
 │   │       ├── graph-store.ts
@@ -171,8 +171,9 @@ Cuatro stats grandes (Fraunces 3.4rem italic + tabular), tres "Excursions" como 
 Layout split:
 - Mensajes en grid `[auto_1fr]` — la columna izquierda tiene `Q.`/`A.` en Fraunces italic
 - Input con border-bottom only (sin box obvio)
-- Drawer lateral para historial (slide-in from right)
+- Drawer lateral para historial (slide-in from right) con **input de búsqueda** (filtra por título + contenido de mensajes) y botón **"Load more"** que va trayendo páginas via `?limit=20&offset=N`
 - Indicador "consulting…" con 3 dots `animate-ellipsis-pulse`
+- Header con **checkbox "Re-rank"** ligado a `useRerank` (default `true`) en `chat-store`. Si lo desactivas, el backend salta el rerank Claude y devuelve top-10 del vector search directo — más rápido y barato, menos preciso. Útil para comparar calidad o cuando la query ya es muy específica.
 
 ### 3.3 `/graph` Constellations
 
@@ -185,13 +186,19 @@ Cytoscape full-canvas con:
 - Switch automático cose-bilkent → cose si nodes > 400
 - Banner amber cuando nodes >= limit invitando a filtrar
 
+En el header, **dropdown de export PNG / SVG**. PNG usa `cy.png({full: true, scale: 2})`. SVG llama `exportGraphSVG()` en `lib/graph-export.ts`: si el plugin `cytoscape-svg` está cargado usa `cy.svg()` nativo; sino genera el SVG manualmente recorriendo positions + data del grafo (fallback puro, sin deps adicionales).
+
 ### 3.4 `/repos` Library
 
-Buscador con `⌕` glyph y border-bottom only. Filtros como underline-only selects. Listado en `grid-cols-[auto_1fr_auto]` con numerales tabulares, nombres mono, stars en Fraunces. Paginación con `← Previous / Next →`.
+Buscador con `⌕` glyph y border-bottom only. Filtros como underline-only selects: **All / Pending / Done / Error** para `sync_status`, además de category y language. Listado en `grid-cols-[auto_1fr_auto]` con numerales tabulares, nombres mono, stars en Fraunces. Paginación con `← Previous / Next →`.
+
+En el header de la página, **dropdown "Export ↓"** con dos opciones (CSV / JSON). Respeta los filtros activos: si tienes "AI/ML + Python + Done" seleccionados, el export contiene solo esos repos. Pega a `GET /api/repos/export?format=...&search=...&category=...`.
 
 ### 3.5 `/repos/[id]`
 
 Layout 1:2 (sidebar atributos | contenido). Atributos como `<dl>` con border-bottom. Capabilities/integration/use-cases como secciones con glyphs distintos (`✦ ↔ §`). Neighbors al final del sidebar.
+
+En el header de la ficha, botón **"Reprocess ↻"** que pega a `POST /api/repos/{id}/reprocess` — útil cuando cambiaste el prompt de classify o cuando el repo se quedó en `sync_status='error'`. Toast confirmando "Queued for reprocessing"; el nuevo profile aparece en ~30s.
 
 ### 3.6 `/reports` Publications + `/reports/[id]`
 
@@ -200,6 +207,8 @@ Generator como **radio-list** (no select, más deliberado). Streaming preview en
 ### 3.7 `/sync` Telemetry
 
 Status grande con Fraunces italic. Progress bar visible solo cuando `isRunning`. Instruments con dots de color por estado. 6 pipeline stages como cards de 3-columns en grid de 1px.
+
+Cuando `isRunning`, al lado de los botones de trigger aparece un **botón "Cancel ✕"** que pega a `POST /api/sync/cancel`. El backend marca la flag Redis y el worker sale entre repos — no aborta el repo en proceso a media, por lo que no corrompe nada.
 
 ### 3.8 `/obsidian` Vault
 
@@ -216,15 +225,19 @@ interface ChatState {
   messages: ChatMessage[];
   conversationId: string | null;
   isStreaming: boolean;
+  useRerank: boolean;                // ← default true; checkbox en header
   addUserMessage(content: string): void;
   startAssistantMessage(): string;  // returns id of placeholder
   appendToAssistant(id: string, chunk: string): void;
   setStreaming(v: boolean): void;
   setConversationId(id: string): void;
+  setUseRerank(v: boolean): void;
   clearChat(): void;
   loadConversation(id: string, messages: ChatMessage[]): void;
 }
 ```
+
+`useRerank` se persiste al `localStorage` para que la preferencia sobreviva refreshes. Pasa al backend como `use_rerank` en el body de `POST /api/chat`.
 
 El patrón `startAssistantMessage` returns id es importante: deja crear un placeholder vacío y luego `appendToAssistant` solo toca ese id, no el último mensaje (que podría no ser el assistant si el user envió 2 mensajes rápido).
 
@@ -296,12 +309,20 @@ Agrupadas por dominio. Ver [`API.md`](API.md) para el contrato HTTP de cada una.
 
 | Categoría | Funciones |
 |---|---|
-| Chat | `streamChat`, `queryRepos`, `suggestIdeas`, `listConversations`, `getConversation`, `deleteConversation` |
+| Chat | `streamChat` (acepta `useRerank`), `queryRepos`, `suggestIdeas`, `listConversations` (acepta `search`, `limit`, `offset`), `getConversation`, `deleteConversation` |
 | Graph | `getGraph`, `getClusters`, `getNeighbors` |
-| Repos | `listRepos`, `getRepoDetail` |
+| Repos | `listRepos` (acepta `syncStatus`), `getRepoDetail`, `reprocessRepo`, `exportCatalogue` |
 | Reports | `listReports`, `streamReport`, `getReport`, `exportReport` |
-| Sync | `getStats`, `getHealth`, `getSyncStatus`, `triggerSync` |
+| Sync | `getStats`, `getHealth`, `getSyncStatus`, `triggerSync` (acepta `reconcileRemoved`), `cancelSync` |
 | Obsidian | `getObsidianHealth`, `exportRepoToObsidian`, `exportAllReposToObsidian`, `exportReportToObsidian`, `syncObsidianNotes` |
+
+Las funciones nuevas en detalle:
+
+| Función | Pega a | Notas |
+|---|---|---|
+| `reprocessRepo(id)` | `POST /api/repos/{id}/reprocess` | Devuelve `{status: "queued"}` |
+| `exportCatalogue(format, filters)` | `GET /api/repos/export?format=...` | Descarga blob; `format` `csv` o `json` |
+| `cancelSync()` | `POST /api/sync/cancel` | Marca flag Redis; sync sale entre repos |
 
 ---
 

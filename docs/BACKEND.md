@@ -69,12 +69,18 @@ backend/
 async def lifespan(app: FastAPI):
     settings = get_settings()
     configure_logging(settings.log_level)
+    configure_sentry(settings)        # ← FastApiIntegration + LoggingIntegration si SENTRY_DSN set
     state = AppState(settings)        # ← construye TODOS los clients
     set_app_state(state)
+    await validate_pinecone_dims(state)  # ← logea ERROR si mismatch, no crashea
     yield
     await state.close()
     set_app_state(None)
 ```
+
+`configure_sentry()` solo inicializa si `settings.sentry_dsn` está set; sino, no-op. Out-of-the-box, no requiere editar `main.py` después de pegar el DSN en `.env`.
+
+`validate_pinecone_dims()` llama `pinecone_index.describe_index_stats()` y compara contra `settings.embedding_dimensions`. Si no coinciden (típicamente: creaste el index con la dim default 1536 cuando deberían ser 3072), loguea un ERROR descriptivo. La app sigue arrancando — preferimos avisar antes que crashear, porque te deja inspeccionar el resto del sistema mientras arreglás el index.
 
 Una sola instancia de cada cliente (Anthropic, OpenAI, Pinecone, Redis, httpx, SQLAlchemy engine) compartida entre todas las requests. Esto:
 - Evita reconstruir clientes en cada handler
@@ -156,12 +162,14 @@ Patrón **thin router → fat service**:
 ### 4.1 `ChatService`
 
 Responsabilidades:
-1. **Chat RAG con re-rank** (`chat()`): SSE generator. Embed query → vector search top-30 → rerank Claude → top-10 → format context → stream LLM
+1. **Chat RAG con re-rank** (`chat()`): SSE generator. Embed query → vector search top-30 → (opcional) rerank Claude → top-10 → format context → stream LLM. El rerank se salta si el body trae `use_rerank=false`.
 2. **Vector query directo** (`query()`): sin LLM, solo search + hydrate desde DB
 3. **Sugerir ideas** (`suggest()`): persiste cada idea en `project_ideas`
-4. **Gestión de conversaciones**: list, get, delete via Redis
+4. **Gestión de conversaciones**: list paginada con search (`title` + `content` ILIKE), get, delete contra Postgres + Redis
 
-Memory de conversaciones en Redis con TTL 24h, cap a `MAX_CHAT_TURNS=20` pares user/assistant. El cap previene context windows infinitos.
+**Persistencia dual**. Cada turno escribe los dos mensajes en Postgres (`conversations` + `conversation_messages` — ver [`DATA.md`](DATA.md#12-tablas)) **y** los appendea al cache Redis con TTL 24h. La DB es source-of-truth; Redis acelera el read del histórico activo. Un `FLUSHALL` no pierde nada.
+
+Cap de `MAX_CHAT_TURNS=20` pares user/assistant **en el cache Redis** para evitar context windows infinitos al construir el prompt. La DB guarda todo.
 
 ### 4.2 `GraphService`
 
@@ -188,7 +196,11 @@ base = base.where(or_(
 ))
 ```
 
-Sort dinámico via `SORT_COLUMNS` dict. Total count separado para paginación correcta.
+Sort dinámico via `SORT_COLUMNS` dict. Total count separado para paginación correcta. Filtro adicional `sync_status` (`pending|done|error`) aplica un `.where(Repo.sync_status == ...)`.
+
+Operaciones extra:
+- `mark_for_reprocess(repo_id)` — pone `sync_status='pending'`. Lo dispara el endpoint `POST /api/repos/{id}/reprocess` que después lanza `BackgroundTask(_process_repo + _build_relations_for)`.
+- `export(format, filters)` — StreamingResponse de CSV (con headers) o JSON (array). Reusa los mismos filtros que `list`.
 
 ### 4.4 `ReportService`
 
@@ -268,18 +280,44 @@ for attempt in range(max_attempts):
     suffix = "[RETRY] Respond ONLY with JSON..."
 ```
 
+**Prompt caching (Anthropic)**. Cuando un system prompt es `>= 4096` chars, `LLMClient` lo envuelve transparentemente con `cache_control: {type: "ephemeral"}` y deja que Anthropic cachee el prefijo hasta 5 minutos. En chat conversacional (donde el system es estable turno a turno) esto ahorra **~90% de input tokens** sobre el segundo turno en adelante.
+
+```python
+def _maybe_cache_system(self, system: str | list) -> list:
+    if isinstance(system, str) and len(system) >= 4096:
+        return [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+    return system
+```
+
+Stats acumulados en `self._cache_stats` (`cache_creation_input_tokens`, `cache_read_input_tokens`, `input_tokens`, `output_tokens`). Expuesto vía `llm.cache_stats()` para inspección y dashboards futuros.
+
+**Timeouts explícitos**. Cada call al SDK está envuelto en `asyncio.wait_for(...)` con timeouts distintos por uso:
+
+| Operación | Timeout |
+|---|---|
+| `classify_repo` / `classify_relation` | 60s |
+| `complete` | 30s |
+| `stream` | 180s |
+
+Si el SDK se cuelga (rate-limit interno mal manejado, network glitch), revienta predecible en vez de bloquear el handler indefinidamente.
+
 ### 5.2 `EmbeddingsClient`
 
 Trivial wrapper sobre OpenAI:
 ```python
 async def generate(self, texts: list[str]) -> list[list[float]]:
-    response = await self.client.embeddings.create(
-        model=self.model,           # text-embedding-3-large
-        input=texts,
-        dimensions=self.dimensions, # 3072
+    response = await asyncio.wait_for(
+        self.client.embeddings.create(
+            model=self.model,           # text-embedding-3-large
+            input=texts,
+            dimensions=self.dimensions, # 3072
+        ),
+        timeout=30.0,
     )
     return [item.embedding for item in response.data]
 ```
+
+Timeout 30s también aquí — el embed de 100 textos toma <5s en la práctica, 30s es un techo defensivo.
 
 ### 5.3 `VectorStoreClient`
 
@@ -331,6 +369,37 @@ result = await with_retry(
 )
 ```
 
+### 5.8 `api_limiter` (rate limit de la API pública)
+
+Vive en `app/core/rate_limit_api.py`. Es **separado** del rate limiter del worker (`AsyncRateLimiter`, token bucket sobre GitHub) — distinta capa, distinto propósito.
+
+```python
+from slowapi import Limiter
+from slowapi.util import get_remote_address
+
+api_limiter = Limiter(key_func=get_remote_address)
+```
+
+Aplicado por endpoint con decorador:
+
+```python
+@router.post("/chat")
+@api_limiter.limit("30/minute")
+async def chat_endpoint(request: Request, ...): ...
+```
+
+| Endpoint | Límite |
+|---|---|
+| chat | 30/min |
+| query | 60/min |
+| suggest | 10/min |
+| reports/generate | 5/min |
+| sync/trigger, sync/cancel | 5/min |
+| repos (list) | 120/min |
+| default | 200/min |
+
+Si excedés, `slowapi` devuelve 429 con `Retry-After`. Es protección anti-scraping si exponés la API; no afecta uso single-user normal.
+
 ### 5.7 `ObsidianClient`
 
 Dos transports con fallback automático:
@@ -366,6 +435,8 @@ Las características que permiten correr 1973 repos × ~5 calls externas cada un
 | LLM JSON retry con prompt reforzado | `LLMClient._parse_llm_json` |
 | Per-repo isolation | `try` por repo en el orchestrator |
 | Progress to Redis | `_report(status, processed, total, current_repo)` |
+| **Cancel flag** | `_check_cancel()` chequea Redis `sync:cancel` entre repos; si `true`, sale clean con `SyncLog.status='cancelled'` |
+| **Reconcile removed** | `_reconcile_removed()` activado con `reconcile_removed=True`: marca `removed=True` los repos que ya no estás starreando |
 | Sync log persistente | tabla `sync_log` con error_message |
 | Cleanup garantizado | `finally` cierra http_client + cache |
 
@@ -380,16 +451,42 @@ Las características que permiten correr 1973 repos × ~5 calls externas cada un
 | `EXTERNAL_HEALTH_TTL_SECONDS` | 60 | `sync_service.py` |
 | `MAX_KEY_FILES` por repo | 5 | `github_fetcher.py` |
 | Truncate README a | 8000 chars | `llm.py` |
+| Prompt cache threshold | 4096 chars | `llm.py` |
 
-### 6.3 CLI
+### 6.3 Pull annotations desde Obsidian (cierra el loop)
 
-```bash
-python -m app.worker.cli --full
-# o
-python -m app.worker.cli       # incremental
+Después de procesar cada repo, el orchestrator llama:
+
+```python
+async def _index_obsidian_annotations(self, repo: Repo) -> None:
+    if not self.obsidian.enabled:
+        return
+    text = await self.obsidian_service.pull_annotations(repo)
+    if not text:
+        return
+    [vec] = await self.embeddings.generate([text])
+    self.vector_store.upsert(
+        [{
+            "id": f"obsidian:annotation:{repo.id}",
+            "values": vec,
+            "metadata": {"repo_id": str(repo.id), "source": "obsidian_annotation"},
+        }],
+        namespace="obsidian",
+    )
 ```
 
-Esto es equivalente a `POST /api/sync/trigger` pero síncrono y sin pasar por FastAPI. Útil para batch jobs y cron.
+Solo corre si `obsidian.enabled` (token o vault path configurados). Lo que escribiste bajo `## Notes` en la nota Obsidian del repo aparece automáticamente en el namespace `obsidian` del index — el chat puede citarlo en el siguiente turno sin que dispares `/api/obsidian/sync-notes` a mano.
+
+### 6.4 CLI
+
+```bash
+python -m app.worker.cli --full                # full re-sync
+python -m app.worker.cli                       # incremental
+python -m app.worker.cli --reconcile           # incremental + mark removed
+python -m app.worker.cli --full --reconcile    # full + mark removed
+```
+
+Esto es equivalente a `POST /api/sync/trigger` pero síncrono y sin pasar por FastAPI. Útil para batch jobs y cron. El flag `--reconcile` mapea al query param `reconcile_removed=true` del endpoint.
 
 ---
 

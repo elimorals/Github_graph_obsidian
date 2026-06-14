@@ -19,11 +19,13 @@ export default function ChatPage() {
     messages,
     conversationId,
     isStreaming,
+    useRerank,
     addUserMessage,
     startAssistantMessage,
     appendToAssistant,
     setStreaming,
     setConversationId,
+    setUseRerank,
     clearChat,
   } = useChatStore();
 
@@ -42,7 +44,11 @@ export default function ChatPage() {
 
     const assistantId = startAssistantMessage();
 
-    const { startStream } = streamChat(message, conversationId ?? undefined);
+    const { startStream } = streamChat(
+      message,
+      conversationId ?? undefined,
+      useRerank,
+    );
     startStream(
       (chunk) => appendToAssistant(assistantId, chunk),
       (convId) => {
@@ -64,7 +70,19 @@ export default function ChatPage() {
         title="A conversation with the atlas"
         description="The catalogue holds a vocabulary — categories, technologies, capabilities. Ask in plain prose; receive cited prose in return."
         actions={
-          <div className="flex gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <label
+              title="When on, candidate repos are re-ranked by Claude Haiku before generating the answer. Turn off if responses feel off."
+              className="flex items-center gap-2 rounded-sm border border-border/60 px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground"
+            >
+              <input
+                type="checkbox"
+                checked={useRerank}
+                onChange={(e) => setUseRerank(e.target.checked)}
+                className="h-3 w-3 accent-amber"
+              />
+              <span>Re-rank</span>
+            </label>
             <button
               onClick={() => setDrawerOpen(true)}
               className="rounded-sm border border-border/60 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground transition-colors hover:border-amber/40 hover:text-amber"

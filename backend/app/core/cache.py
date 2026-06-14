@@ -7,6 +7,7 @@ class RedisCache:
     """Thin async wrapper over Redis with domain helpers for sync status and chat history."""
 
     SYNC_STATUS_KEY = "sync:status"
+    SYNC_CANCEL_KEY = "sync:cancel"
     CHAT_PREFIX = "chat:"
     DEFAULT_CHAT_TTL = 86400  # 24h
     DEFAULT_SYNC_TTL = 3600   # 1h
@@ -41,6 +42,17 @@ class RedisCache:
 
     async def set_sync_status(self, status: dict, ttl: int | None = None) -> None:
         await self.set_json(self.SYNC_STATUS_KEY, status, ttl=ttl or self.DEFAULT_SYNC_TTL)
+
+    # ---------- Sync cancellation flag (gap 8) ----------
+
+    async def request_sync_cancel(self, ttl: int = 600) -> None:
+        await self.set(self.SYNC_CANCEL_KEY, "1", ttl=ttl)
+
+    async def sync_cancel_requested(self) -> bool:
+        return await self.get(self.SYNC_CANCEL_KEY) is not None
+
+    async def clear_sync_cancel(self) -> None:
+        await self.delete(self.SYNC_CANCEL_KEY)
 
     # ---------- Chat conversation helpers ----------
 

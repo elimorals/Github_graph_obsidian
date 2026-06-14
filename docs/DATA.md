@@ -33,6 +33,11 @@ Definición en `backend/app/models/schemas.py`. Migración inicial en `backend/a
    │ sync_log   │    │ reports  │    │ project_ │
    │ (auditoría)│    │          │    │ ideas    │
    └────────────┘    └──────────┘    └──────────┘
+
+   ┌──────────────────┐          ┌──────────────────────┐
+   │  conversations   │ 1:N ───► │ conversation_messages│
+   │  (chat threads)  │          │ (mensajes)           │
+   └──────────────────┘          └──────────────────────┘
 ```
 
 ### 1.2 Tablas
@@ -146,17 +151,47 @@ Auditoría de cada sync.
 | `repos_added` | int | |
 | `repos_updated` | int | |
 | `repos_removed` | int | |
-| `status` | str | `running` \| `completed` \| `failed` |
+| `status` | str | `running` \| `completed` \| `failed` \| `cancelled` |
 | `error_message` | text nullable | excerpt del exception |
 
 **Índice**: `started_at` desc.
+
+#### `conversations`
+
+Threads de chat persistidos en Postgres (antes solo vivían en Redis y se perdían con un flush). Source-of-truth; Redis solo cachea el histórico activo.
+
+| Columna | Tipo | Notas |
+|---|---|---|
+| `id` | UUID PK | mismo UUID que se devuelve en SSE como `conversation_id` |
+| `title` | text nullable | derivado del primer mensaje (auto) o seteado por el usuario |
+| `created_at` | timestamptz | |
+| `updated_at` | timestamptz | bumpeado en cada nuevo mensaje; usado para ordenar el listado |
+
+**Índice**: `updated_at` desc.
+
+#### `conversation_messages`
+
+Mensajes individuales de cada thread.
+
+| Columna | Tipo | Notas |
+|---|---|---|
+| `id` | UUID PK | |
+| `conversation_id` | UUID FK→conversations | ON DELETE CASCADE |
+| `role` | str | `user` \| `assistant` |
+| `content` | text | mensaje completo (sin truncar) |
+| `created_at` | timestamptz | orden estable dentro del thread |
+
+**Índices**: `conversation_id`, `(conversation_id, created_at)` para reproducir orden.
+
+El endpoint `GET /api/chat/conversations?search=...` hace ILIKE en `conversations.title` **y** `conversation_messages.content` (matchea cualquier mensaje del thread). La paginación usa `limit`/`offset` sobre conversations.
 
 ### 1.3 Migraciones Alembic
 
 Configurado en `backend/alembic/`:
 
 - `env.py` — async engine config. Apunta a `Base.metadata` de `schemas.py`
-- `versions/001_initial_schema.py` — crea las 6 tablas + índices + constraints
+- `versions/001_initial_schema.py` — crea las 6 tablas originales + índices + constraints
+- `versions/002_add_conversations.py` — agrega `conversations` + `conversation_messages` con FK + cascade + índices. El `entrypoint.sh` corre `alembic upgrade head` así que aplica automáticamente al redeploy.
 
 Comandos:
 ```bash
@@ -244,7 +279,8 @@ Versión: **redis 7-alpine**. Driver: **redis 5.3 async**. Sin persistencia conf
 | Pattern | Tipo | TTL | Set por |
 |---|---|---|---|
 | `sync:status` | JSON | 1h | `_report()` del worker |
-| `chat:{conversation_id}` | JSON array | 24h | `ChatService.chat` después de cada turno |
+| `sync:cancel` | string `"1"` | sin TTL (se borra al consumir) | `POST /api/sync/cancel` — flag que el worker chequea entre repos |
+| `chat:{conversation_id}` | JSON array | 24h | `ChatService.chat` después de cada turno; **cache solamente** — Postgres es source-of-truth |
 | `health:external` | JSON | 60s | `SyncService._external_health` |
 
 ### 3.2 Layout JSON
@@ -431,15 +467,12 @@ Luego `python -m app.worker.cli` reusa los Repos (no re-fetchea de GitHub) pero 
 
 ### Borrar repos desestrellados
 
-GitHub no notifica "desestrellaste X". El sync incremental solo agrega nuevos. Para limpiar:
+GitHub no notifica "desestrellaste X". El sync incremental solo agrega nuevos. Para limpiar, usa el flag `--reconcile` (CLI) o el query param `?reconcile_removed=true` en el trigger:
 
-```python
-# script ad-hoc (no implementado por defecto)
-async with session_factory() as s:
-    starred_ids = {r["github_id"] async for r in fetcher.fetch_starred_repos()}
-    db_ids = (await s.execute(select(Repo.github_id))).scalars().all()
-    removed = set(db_ids) - starred_ids
-    await s.execute(update(Repo).where(Repo.github_id.in_(removed)).values(removed=True))
+```bash
+python -m app.worker.cli --reconcile
+# o
+curl -X POST "http://localhost:8000/api/sync/trigger?incremental=true&reconcile_removed=true"
 ```
 
-Los GraphService y ReposService ya filtran por `removed=False`, así que basta con marcar.
+Internamente, `IngestionOrchestrator._reconcile_removed()` compara el set de starred actuales contra la DB y marca `removed=True` los faltantes. Los GraphService y ReposService ya filtran por `removed=False`, así que desaparecen del catálogo sin perder histórico.

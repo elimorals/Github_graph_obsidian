@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { PageHeader } from "@/components/shared/page-header";
 import { Progress } from "@/components/ui/progress";
-import { getSyncStatus, triggerSync, getHealth } from "@/lib/api";
+import { getSyncStatus, triggerSync, getHealth, cancelSync } from "@/lib/api";
 import { toast } from "@/lib/stores/toast-store";
 import type { SyncStatus, HealthStatus } from "@/types";
 
@@ -87,6 +87,21 @@ export default function SyncPage() {
     }
   };
 
+  const handleCancel = async () => {
+    try {
+      await cancelSync();
+      toast.info(
+        "Cancel requested",
+        "The worker will stop after the current repo.",
+      );
+    } catch (err) {
+      toast.error(
+        "Could not request cancel",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
+
   const isRunning =
     status?.status === "running" || status?.status === "processing";
   const progress =
@@ -113,7 +128,15 @@ export default function SyncPage() {
         title="Observatory instruments"
         description="Sync the starred catalogue from GitHub, vectorise it, and rebuild the constellation map. The pipeline is idempotent and incremental by default."
         actions={
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            {isRunning ? (
+              <button
+                onClick={handleCancel}
+                className="rounded-sm border border-destructive/60 bg-destructive/10 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-destructive transition-colors hover:bg-destructive/20"
+              >
+                Cancel ✕
+              </button>
+            ) : null}
             <button
               onClick={() => handleTrigger(true)}
               disabled={isRunning || isTriggering}

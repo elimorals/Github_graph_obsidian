@@ -7,7 +7,13 @@ import { GraphControls } from "@/components/graph/graph-controls";
 import { NodePanel } from "@/components/graph/node-panel";
 import { useGraphStore } from "@/lib/stores/graph-store";
 import { getGraph, getClusters } from "@/lib/api";
-import { exportGraphPNG } from "@/lib/graph-export";
+import { exportGraphPNG, exportGraphSVG } from "@/lib/graph-export";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 export default function GraphPage() {
   const { nodes, filters, isLoading, setGraphData, setClusters, setLoading } =
@@ -55,16 +61,34 @@ export default function GraphPage() {
         description={`${nodes.length.toLocaleString()} stars charted. Pan, zoom and dwell on a node to summon its catalogue entry.`}
         actions={
           nodes.length > 0 ? (
-            <button
-              onClick={() =>
-                exportGraphPNG(
-                  `constellation-${new Date().toISOString().slice(0, 10)}.png`,
-                )
-              }
-              className="rounded-sm border border-border/60 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground transition-colors hover:border-amber/40 hover:text-amber"
-            >
-              Export PNG ↓
-            </button>
+            <DropdownMenu>
+              <DropdownMenuTrigger className="rounded-sm border border-border/60 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground transition-colors hover:border-amber/40 hover:text-amber">
+                Export ↓
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                className="font-mono text-[11px] uppercase tracking-[0.12em]"
+              >
+                <DropdownMenuItem
+                  onClick={() =>
+                    exportGraphPNG(
+                      `constellation-${new Date().toISOString().slice(0, 10)}.png`,
+                    )
+                  }
+                >
+                  PNG · raster
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onClick={() =>
+                    exportGraphSVG(
+                      `constellation-${new Date().toISOString().slice(0, 10)}.svg`,
+                    )
+                  }
+                >
+                  SVG · vector
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           ) : undefined
         }
       />

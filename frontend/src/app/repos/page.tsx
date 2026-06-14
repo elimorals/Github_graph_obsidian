@@ -3,8 +3,15 @@
 import { useEffect, useState, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { PageHeader } from "@/components/shared/page-header";
-import { listRepos } from "@/lib/api";
+import { listRepos, exportCatalogue } from "@/lib/api";
+import { toast } from "@/lib/stores/toast-store";
 import type { RepoListItem, ReposListFilters } from "@/types";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 const PAGE_SIZE = 25;
 
@@ -23,6 +30,8 @@ export default function ReposPage() {
   const [searchInput, setSearchInput] = useState("");
   const [language, setLanguage] = useState<string>("");
   const [category, setCategory] = useState<string>("");
+  const [syncStatus, setSyncStatus] =
+    useState<ReposListFilters["sync_status"] | "">("");
   const [sort, setSort] = useState<ReposListFilters["sort"]>("stars");
   const [offset, setOffset] = useState(0);
 
@@ -33,6 +42,7 @@ export default function ReposPage() {
         search: search || undefined,
         language: language || undefined,
         category: category || undefined,
+        sync_status: syncStatus || undefined,
         sort,
         order: "desc",
         limit: PAGE_SIZE,
@@ -47,7 +57,7 @@ export default function ReposPage() {
     } finally {
       setLoading(false);
     }
-  }, [search, language, category, sort, offset]);
+  }, [search, language, category, syncStatus, sort, offset]);
 
   useEffect(() => {
     load();
@@ -64,8 +74,33 @@ export default function ReposPage() {
     setSearch("");
     setLanguage("");
     setCategory("");
+    setSyncStatus("");
     setSort("stars");
     setOffset(0);
+  };
+
+  const handleExport = async (format: "csv" | "json") => {
+    try {
+      const blob = await exportCatalogue(format, {
+        search: search || undefined,
+        category: category || undefined,
+        language: language || undefined,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `stargraph-catalogue.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+      toast.success("Export ready", `${format.toUpperCase()} downloaded.`);
+    } catch (err) {
+      toast.error(
+        "Export failed",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   };
 
   const languages = useMemo(
@@ -91,7 +126,25 @@ export default function ReposPage() {
         eyebrow="Folio § Library"
         folio="No. 06"
         title="The flat catalogue"
-        description={`${total.toLocaleString()} entries on record. Search by name, summary, or topic; refine by language, category, or sort.`}
+        description={`${total.toLocaleString()} entries on record. Search by name, summary, or topic; refine by language, category, status, or sort.`}
+        actions={
+          <DropdownMenu>
+            <DropdownMenuTrigger className="rounded-sm border border-border/60 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground transition-colors hover:border-amber/40 hover:text-amber">
+              Export ↓
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align="end"
+              className="font-mono text-[11px] uppercase tracking-[0.12em]"
+            >
+              <DropdownMenuItem onClick={() => handleExport("csv")}>
+                CSV · spreadsheet
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => handleExport("json")}>
+                JSON · array
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        }
       />
 
       {/* Search + filters */}
@@ -146,6 +199,35 @@ export default function ReposPage() {
             }}
             options={categories}
           />
+          <label className="flex items-center gap-2">
+            <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground/70">
+              Status
+            </span>
+            <select
+              value={syncStatus}
+              onChange={(e) => {
+                setSyncStatus(
+                  (e.target.value || "") as ReposListFilters["sync_status"] | "",
+                );
+                setOffset(0);
+              }}
+              className="border-0 border-b border-border/60 bg-transparent pb-0.5 pr-2 font-mono text-[12px] uppercase tracking-wider text-foreground focus:border-amber focus:outline-none"
+            >
+              <option value="" className="bg-card">
+                All
+              </option>
+              <option value="pending" className="bg-card">
+                Pending
+              </option>
+              <option value="done" className="bg-card">
+                Done
+              </option>
+              <option value="error" className="bg-card">
+                Error
+              </option>
+            </select>
+          </label>
+
           <label className="flex items-center gap-2">
             <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground/70">
               Sort

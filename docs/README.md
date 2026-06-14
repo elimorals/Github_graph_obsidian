@@ -111,11 +111,11 @@ Es una decisión consciente del sistema visual "Celestial Cartography". Ver [`FR
 | Repos starred soportados | sin límite teórico; testeado para ~2000 |
 | Dimensión de embeddings | 3072 (text-embedding-3-large) |
 | Namespaces en Pinecone | 4 (identity / content / integration / obsidian) |
-| Endpoints HTTP | ~30 |
+| Endpoints HTTP | ~36 |
 | Páginas frontend | 7 |
 | Tests | 27 (15 backend, 12 frontend) |
 | Tiempo ingestión completa | 4-6 horas para 2000 repos |
-| Costo ingestión inicial | $30-55 USD |
+| Costo ingestión inicial | $30-55 USD (−~90% input tokens con prompt caching) |
 | Costo mensual operacional | $5-20 USD |
 
 ---
@@ -147,9 +147,11 @@ Stargraph transforma tus repos starred de GitHub de un "bookmark dump" en un atl
    - **Grafo visual** con Cytoscape — explorar relaciones
    - **Reportes** generados con Claude Opus — landscape, project ideas, gap analysis
 
-4. **Bidireccional con Obsidian**: exporta cada repo como nota markdown con frontmatter y wikilinks. Tus anotaciones bajo `## Notes` se indexan a Pinecone y el chat puede citarlas.
+4. **Bidireccional con Obsidian**: exporta cada repo como nota markdown con frontmatter y wikilinks. Tus anotaciones bajo `## Notes` se indexan a Pinecone **automáticamente durante la ingestión** y el chat puede citarlas.
 
-5. **Single-user, local-first**: diseñado para correr en tu máquina. Costo total: $30-55 inicial + $5-20/mes.
+5. **Single-user, local-first**: diseñado para correr en tu máquina. Costo total: $30-55 inicial + $5-20/mes. Prompt caching de Anthropic ahorra ~90% de input tokens en turnos repetidos.
+
+6. **Operación segura**: rate limit por IP (`slowapi`), body size limits Pydantic, conversations persistidas en Postgres (sobreviven flush de Redis), cancel de sync en curso, cleanup de repos desestrellados, re-procesar un repo desde la UI, exports CSV/JSON/SVG.
 
 El proyecto es **production-ready en código** (resiliente, testeado, documentado, dockerizado, CI). Lo único pendiente para usarlo es: API keys + Pinecone index + ingestión inicial.
 

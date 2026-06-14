@@ -99,15 +99,17 @@ Agregados de la DB para el Dashboard.
 
 ---
 
-### `POST /api/sync/trigger?incremental=true`
+### `POST /api/sync/trigger?incremental=true&reconcile_removed=false`
 
-Lanza ingestión en background.
+Lanza ingestión en background. Rate-limited a **5/min** por IP.
 
-**Query**: `incremental` (bool, default `true`). `false` = full re-sync.
+**Query**:
+- `incremental` (bool, default `true`). `false` = full re-sync.
+- `reconcile_removed` (bool, default `false`). Si `true`, compara starred actuales vs DB y marca `removed=True` los que ya no estén starreados (soft-delete). Los services filtran por `removed=False`, así que desaparecen del catálogo sin perder histórico.
 
 **Response 200**:
 ```json
-{ "status": "triggered", "incremental": true }
+{ "status": "triggered", "incremental": true, "reconcile_removed": false }
 ```
 
 Si ya hay otro sync corriendo:
@@ -117,22 +119,45 @@ Si ya hay otro sync corriendo:
 
 ---
 
+### `POST /api/sync/cancel`
+
+Cancela el sync en curso (si lo hay). Implementado vía flag Redis `sync:cancel` que el worker chequea entre repos. El sync sale limpio (no corrompe el repo en proceso), marca el `SyncLog` con `status='cancelled'`. Rate-limited a **5/min**.
+
+**Response 200**:
+```json
+{ "status": "cancelling" }
+```
+
+Si no había sync corriendo:
+```json
+{ "status": "idle" }
+```
+
+---
+
 ## Chat
 
 ### `POST /api/chat`
 
-Chat conversacional con RAG. **Streaming SSE**.
+Chat conversacional con RAG. **Streaming SSE**. Rate-limited a **30/min** por IP.
 
 **Body**:
 ```json
 {
   "message": "What ML serving frameworks do I have starred?",
   "conversation_id": null,
-  "filters": null
+  "filters": null,
+  "use_rerank": true
 }
 ```
 
 `conversation_id` puede ser `null` (genera uno nuevo) o el UUID de una conversación previa para continuarla.
+
+`message` está limitado a **4000 chars** (Pydantic `Field(max_length=4000)`); excederlo devuelve 422.
+
+`use_rerank` (default `true`): si `false`, el backend salta el rerank Claude y usa directamente top-10 del vector search. Más rápido y barato, pero menos preciso. Útil para queries ya muy específicas o para comparar calidad.
+
+Los dos mensajes se persisten en Postgres (`conversations` + `conversation_messages`) además de cachearse en Redis — la conversación sobrevive a `redis-cli FLUSHALL`.
 
 **Response** (`text/event-stream`):
 ```
@@ -154,7 +179,7 @@ Frontend consume con `fetch().body.getReader()` y un parser SSE manual.
 
 ### `POST /api/chat/query`
 
-Búsqueda vectorial directa, sin generación.
+Búsqueda vectorial directa, sin generación. Rate-limited a **60/min** por IP.
 
 **Body**:
 ```json
@@ -165,6 +190,8 @@ Búsqueda vectorial directa, sin generación.
   "filters": null
 }
 ```
+
+`query` máximo **1000 chars**.
 
 `namespace` puede ser `identity` (default), `content`, `integration`.
 
@@ -191,7 +218,7 @@ Búsqueda vectorial directa, sin generación.
 
 ### `POST /api/chat/suggest`
 
-Genera 3-5 ideas de proyectos combinando los repos dados. Persiste cada idea en `project_ideas`.
+Genera 3-5 ideas de proyectos combinando los repos dados. Persiste cada idea en `project_ideas`. Rate-limited a **10/min** por IP.
 
 **Body**:
 ```json
@@ -200,6 +227,8 @@ Genera 3-5 ideas de proyectos combinando los repos dados. Persiste cada idea en 
   "goal": "Build a tool for X"
 }
 ```
+
+Límites: `repo_ids` min 1 / max 50 items; `goal` máximo 500 chars.
 
 **Response 200**:
 ```json
@@ -219,26 +248,36 @@ Genera 3-5 ideas de proyectos combinando los repos dados. Persiste cada idea en 
 
 ---
 
-### `GET /api/chat/conversations`
+### `GET /api/chat/conversations?search=...&limit=20&offset=0`
 
-Lista de threads de chat almacenados en Redis.
+Lista paginada de threads de chat persistidos en Postgres.
+
+**Query params**:
+- `search` (str, opcional) — ILIKE en `conversations.title` + `conversation_messages.content` (matchea cualquier mensaje de la conversación)
+- `limit` (int, default 20)
+- `offset` (int, default 0)
 
 **Response 200**:
 ```json
 {
-  "conversations": [
+  "items": [
     {
       "id": "abc-123",
       "first_message": "What ML frameworks...",
       "last_role": "assistant",
       "last_message_preview": "Looking at your stars,...",
-      "message_count": 6
+      "message_count": 6,
+      "updated_at": "2026-06-13T15:32:00+00:00"
     }
-  ]
+  ],
+  "total": 47,
+  "limit": 20,
+  "offset": 0,
+  "has_more": true
 }
 ```
 
-Ordenado por `message_count` desc.
+Ordenado por `updated_at` desc. La UI usa "Load more" para acumular páginas.
 
 ---
 
@@ -347,12 +386,13 @@ BFS desde un repo, devuelve subgrafo inducido.
 
 ### `GET /api/repos`
 
-Catálogo plano paginable.
+Catálogo plano paginable. Rate-limited a **120/min** por IP.
 
 **Query params**:
 - `search` (str) — ILIKE en full_name, description, summary
 - `category` (str)
 - `language` (str)
+- `sync_status` (enum, opcional): `pending` | `done` | `error` — filtra por estado del worker
 - `sort` (enum, default `stars`): `stars` | `name` | `recent` | `starred`
 - `order` (enum, default `desc`): `asc` | `desc`
 - `limit` (int 1-200, default 50)
@@ -399,11 +439,42 @@ Ficha completa de un repo incluyendo perfil y conteo de relaciones.
 
 ---
 
+### `POST /api/repos/{repo_id}/reprocess`
+
+Marca el repo como `sync_status='pending'` y dispara un `BackgroundTask` que corre `_process_repo` (re-clasifica + re-embebe) y `_build_relations_for` (recomputa aristas). Útil cuando cambiaste el prompt de classify o cuando el repo tuvo un README muy raro.
+
+**Response 200**:
+```json
+{ "status": "queued", "id": "uuid" }
+```
+
+**Error 404**: `{ "detail": "Repo not found" }`
+
+La UI lo expone como botón "Reprocess ↻" en `/repos/[id]`.
+
+---
+
+### `GET /api/repos/export?format=csv`
+
+Descarga el catálogo entero como archivo. Streaming response (`StreamingResponse`) para no cargar todo en memoria.
+
+**Query params**:
+- `format` (enum, default `csv`): `csv` | `json`
+- `search`, `category`, `language`, `sync_status` — mismos filtros que `GET /api/repos`
+
+**Response 200**:
+- `csv`: `Content-Type: text/csv` + `Content-Disposition: attachment; filename="stargraph-repos.csv"`. Headers en la primera fila (id, full_name, description, language, stars, category, technologies, summary, etc.).
+- `json`: `application/json`, array `[ { ... }, ... ]`.
+
+La UI expone esto como dropdown "Export ↓" en `/repos`.
+
+---
+
 ## Reports
 
 ### `POST /api/reports/generate`
 
-Genera reporte streaming. **SSE**.
+Genera reporte streaming. **SSE**. Rate-limited a **5/min** por IP (es la operación más cara — Opus).
 
 **Body**:
 ```json
@@ -415,6 +486,8 @@ Genera reporte streaming. **SSE**.
 ```
 
 Tipos: `full_landscape`, `project_ideas`, `tech_stack_combos`, `gap_analysis`.
+
+`focus_areas` máximo **10 strings × 200 chars** cada una.
 
 **Response** (SSE):
 ```
@@ -574,6 +647,37 @@ while (true) {
 ```
 
 Ver `readSSE` en `api.ts` para la implementación completa.
+
+---
+
+## Rate limits
+
+Implementados con `slowapi` (`app/core/rate_limit_api.py`), key = IP del cliente. Si excedés, devuelve 429.
+
+| Endpoint | Límite |
+|---|---|
+| `POST /api/chat` | 30/min |
+| `POST /api/chat/query` | 60/min |
+| `POST /api/chat/suggest` | 10/min |
+| `POST /api/reports/generate` | 5/min |
+| `POST /api/sync/trigger` | 5/min |
+| `POST /api/sync/cancel` | 5/min |
+| `GET /api/repos` | 120/min |
+| Otros endpoints | 200/min (default) |
+
+---
+
+## Body size limits
+
+Definidos con Pydantic `Field(max_length=...)`. Exceder devuelve 422 con detalle del campo.
+
+| Campo | Límite |
+|---|---|
+| `ChatRequest.message` | 4000 chars |
+| `QueryRequest.query` | 1000 chars |
+| `SuggestRequest.repo_ids` | min 1, max 50 items |
+| `SuggestRequest.goal` | 500 chars |
+| `ReportRequest.focus_areas` | max 10 items × 200 chars cada uno |
 
 ---
 

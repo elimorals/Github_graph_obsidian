@@ -155,6 +155,7 @@ export interface ReposListFilters {
   search?: string;
   category?: string;
   language?: string;
+  sync_status?: "pending" | "done" | "error";
   sort?: "stars" | "name" | "recent" | "starred";
   order?: "asc" | "desc";
   limit?: number;
@@ -165,10 +166,21 @@ export interface ReposListFilters {
 
 export interface ConversationSummary {
   id: string;
+  title?: string | null;
   first_message: string;
-  last_role?: string;
+  last_role?: string | null;
   last_message_preview: string;
   message_count: number;
+  started_at?: string | null;
+  last_message_at?: string | null;
+}
+
+export interface ConversationListResponse {
+  items: ConversationSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
 }
 
 export interface ConversationDetail {

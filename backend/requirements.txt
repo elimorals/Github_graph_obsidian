@@ -23,6 +23,12 @@ httpx==0.28.1
 # Markdown rendering for report exports
 markdown==3.7
 
+# Optional: Sentry (only initialized when SENTRY_DSN is set)
+sentry-sdk[fastapi]==2.18.0
+
+# Rate limiting middleware (gap 6)
+slowapi==0.1.9
+
 # Testing
 pytest==8.3.5
 pytest-asyncio==0.26.0

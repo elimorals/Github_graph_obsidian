@@ -1,13 +1,32 @@
+"""Conversational RAG over the starred-repo knowledge base.
+
+Persistence strategy:
+- DB (`conversations`, `conversation_messages`) is the source of truth.
+- Redis is a hot cache for the **active** thread so streaming a turn doesn't
+  re-read the whole history from Postgres.
+- Cache TTL is 24h; a flush only forces a cold read of DB on the next turn.
+"""
+
 import json
+import logging
 import uuid
 from typing import AsyncIterator, Optional
-from sqlalchemy import select
+
+from sqlalchemy import select, func, or_, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.schemas import Repo, RepoProfile, ProjectIdea
 from app.core.cache import RedisCache
 from app.core.llm import LLMClient
 from app.core.rag import RAGPipeline
+from app.models.schemas import (
+    Conversation,
+    ConversationMessage,
+    ProjectIdea,
+    Repo,
+    RepoProfile,
+)
+
+logger = logging.getLogger(__name__)
 
 
 CHAT_SYSTEM_PROMPT = """You are StarGraph, an assistant that helps the user explore their GitHub starred repositories.
@@ -37,30 +56,43 @@ Respond with ONLY a JSON array (no markdown fences). Each object must have:
 
 
 class ChatService:
-    """Conversational RAG over the starred-repo knowledge base."""
-
-    def __init__(self, db: AsyncSession, rag: RAGPipeline, llm: LLMClient, cache: RedisCache):
+    def __init__(
+        self,
+        db: AsyncSession,
+        rag: RAGPipeline,
+        llm: LLMClient,
+        cache: RedisCache,
+    ):
         self.db = db
         self.rag = rag
         self.llm = llm
         self.cache = cache
+
+    # ============== Streaming chat ==============
 
     async def chat(
         self,
         message: str,
         conversation_id: Optional[str] = None,
         filters: Optional[dict] = None,
+        use_rerank: bool = True,
     ) -> AsyncIterator[tuple[str, str]]:
-        """Yield (text_chunk, conversation_id) tuples while streaming the LLM response."""
-        conv_id = conversation_id or str(uuid.uuid4())
+        """Yield (text_chunk, conversation_id) tuples while streaming."""
+        conv_uuid = await self._resolve_or_create_conversation(conversation_id)
+        conv_id_str = str(conv_uuid)
 
-        # 1. Retrieve context — fetch wider, rerank, keep top 10
-        matches = await self.rag.search(message, top_k=30, namespace="identity", filters=filters)
-        matches = await self.rag.rerank(message, matches, llm=self.llm, top_k=10)
+        # 1. RAG context — wider fetch then optional rerank
+        matches = await self.rag.search(
+            message, top_k=30, namespace="identity", filters=filters
+        )
+        if use_rerank:
+            matches = await self.rag.rerank(message, matches, llm=self.llm, top_k=10)
+        else:
+            matches = matches[:10]
         context = self.rag.format_context(matches, max_repos=10)
 
-        # 2. Load history
-        history = await self.cache.get_conversation(conv_id)
+        # 2. Load history (cache → DB)
+        history = await self._load_history(conv_uuid)
 
         # 3. Build messages
         system = f"{CHAT_SYSTEM_PROMPT}\n\n## Relevant repositories\n{context}"
@@ -73,14 +105,211 @@ class ChatService:
 
         # 4. Stream
         chunks: list[str] = []
-        async for chunk in self.llm.stream(messages=messages, system=system, max_tokens=2048):
+        async for chunk in self.llm.stream(
+            messages=messages, system=system, max_tokens=2048
+        ):
             chunks.append(chunk)
-            yield chunk, conv_id
+            yield chunk, conv_id_str
 
-        # 5. Persist turn after streaming completes
+        # 5. Persist (DB + cache)
         full_response = "".join(chunks)
-        await self.cache.append_to_conversation(conv_id, {"role": "user", "content": message})
-        await self.cache.append_to_conversation(conv_id, {"role": "assistant", "content": full_response})
+        await self._persist_turn(conv_uuid, message, full_response)
+
+    async def _resolve_or_create_conversation(
+        self, conversation_id: Optional[str]
+    ) -> uuid.UUID:
+        if conversation_id:
+            try:
+                cid = uuid.UUID(conversation_id)
+            except ValueError:
+                cid = uuid.uuid4()
+            existing = await self.db.get(Conversation, cid)
+            if existing:
+                return cid
+            # Honor the client-supplied id — they may have stored it offline.
+            self.db.add(Conversation(id=cid))
+            await self.db.commit()
+            return cid
+
+        conv = Conversation()
+        self.db.add(conv)
+        await self.db.commit()
+        await self.db.refresh(conv)
+        return conv.id
+
+    async def _load_history(self, conv_uuid: uuid.UUID) -> list[dict]:
+        cached = await self.cache.get_conversation(str(conv_uuid))
+        if cached:
+            return cached
+        stmt = (
+            select(ConversationMessage)
+            .where(ConversationMessage.conversation_id == conv_uuid)
+            .order_by(ConversationMessage.created_at.asc())
+        )
+        rows = (await self.db.execute(stmt)).scalars().all()
+        history = [{"role": m.role, "content": m.content} for m in rows]
+        # Warm the cache so subsequent turns skip the DB
+        for m in history:
+            await self.cache.append_to_conversation(str(conv_uuid), m)
+        return history
+
+    async def _persist_turn(
+        self, conv_uuid: uuid.UUID, user_text: str, assistant_text: str
+    ) -> None:
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        self.db.add(
+            ConversationMessage(
+                conversation_id=conv_uuid, role="user", content=user_text
+            )
+        )
+        self.db.add(
+            ConversationMessage(
+                conversation_id=conv_uuid,
+                role="assistant",
+                content=assistant_text,
+            )
+        )
+        conv = await self.db.get(Conversation, conv_uuid)
+        if conv is not None:
+            conv.last_message_at = now
+            conv.message_count = (conv.message_count or 0) + 2
+            if not conv.title:
+                # Derive a title from the first user message
+                conv.title = user_text[:100]
+        await self.db.commit()
+
+        await self.cache.append_to_conversation(
+            str(conv_uuid), {"role": "user", "content": user_text}
+        )
+        await self.cache.append_to_conversation(
+            str(conv_uuid), {"role": "assistant", "content": assistant_text}
+        )
+
+    # ============== Listing / retrieval ==============
+
+    async def list_conversations(
+        self,
+        search: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict:
+        """List conversations from DB (paginated, searchable)."""
+        # Subquery for first user message of each conversation
+        first_msg_subq = (
+            select(
+                ConversationMessage.conversation_id,
+                func.min(ConversationMessage.created_at).label("first_at"),
+            )
+            .where(ConversationMessage.role == "user")
+            .group_by(ConversationMessage.conversation_id)
+            .subquery()
+        )
+
+        base = select(Conversation).order_by(desc(Conversation.last_message_at))
+
+        if search:
+            pat = f"%{search.lower()}%"
+            ids_with_match_subq = (
+                select(ConversationMessage.conversation_id)
+                .where(func.lower(ConversationMessage.content).like(pat))
+                .distinct()
+                .subquery()
+            )
+            base = base.where(
+                or_(
+                    Conversation.id.in_(select(ids_with_match_subq.c.conversation_id)),
+                    func.lower(Conversation.title).like(pat)
+                    if True
+                    else None,
+                )
+            )
+
+        # Total before pagination
+        count_stmt = select(func.count()).select_from(base.subquery())
+        total = (await self.db.execute(count_stmt)).scalar() or 0
+
+        rows = (
+            (await self.db.execute(base.limit(limit).offset(offset)))
+            .scalars()
+            .all()
+        )
+
+        # Fetch preview last message per conversation in one query
+        items: list[dict] = []
+        for conv in rows:
+            first_msg_stmt = (
+                select(ConversationMessage)
+                .where(ConversationMessage.conversation_id == conv.id)
+                .order_by(ConversationMessage.created_at.asc())
+                .limit(1)
+            )
+            last_msg_stmt = (
+                select(ConversationMessage)
+                .where(ConversationMessage.conversation_id == conv.id)
+                .order_by(ConversationMessage.created_at.desc())
+                .limit(1)
+            )
+            first_msg = (await self.db.execute(first_msg_stmt)).scalar_one_or_none()
+            last_msg = (await self.db.execute(last_msg_stmt)).scalar_one_or_none()
+
+            items.append(
+                {
+                    "id": str(conv.id),
+                    "title": conv.title,
+                    "first_message": (first_msg.content if first_msg else "")[:120],
+                    "last_role": last_msg.role if last_msg else None,
+                    "last_message_preview": (
+                        last_msg.content if last_msg else ""
+                    )[:120],
+                    "message_count": conv.message_count,
+                    "started_at": conv.started_at.isoformat()
+                    if conv.started_at
+                    else None,
+                    "last_message_at": conv.last_message_at.isoformat()
+                    if conv.last_message_at
+                    else None,
+                }
+            )
+
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+        }
+
+    async def get_conversation(self, conversation_id: str) -> dict:
+        try:
+            cid = uuid.UUID(conversation_id)
+        except ValueError:
+            return {"id": conversation_id, "messages": []}
+
+        stmt = (
+            select(ConversationMessage)
+            .where(ConversationMessage.conversation_id == cid)
+            .order_by(ConversationMessage.created_at.asc())
+        )
+        rows = (await self.db.execute(stmt)).scalars().all()
+        return {
+            "id": conversation_id,
+            "messages": [{"role": m.role, "content": m.content} for m in rows],
+        }
+
+    async def delete_conversation(self, conversation_id: str) -> None:
+        try:
+            cid = uuid.UUID(conversation_id)
+        except ValueError:
+            return
+        conv = await self.db.get(Conversation, cid)
+        if conv:
+            await self.db.delete(conv)
+            await self.db.commit()
+        await self.cache.delete_conversation(conversation_id)
+
+    # ============== Other endpoints ==============
 
     async def query(
         self,
@@ -89,8 +318,10 @@ class ChatService:
         namespace: Optional[str] = None,
         filters: Optional[dict] = None,
     ) -> list[dict]:
-        """Vector search + hydrate from DB. Returns results in similarity-rank order."""
-        matches = await self.rag.search(query, top_k=top_k, namespace=namespace, filters=filters)
+        """Vector search + hydrate from DB."""
+        matches = await self.rag.search(
+            query, top_k=top_k, namespace=namespace, filters=filters
+        )
         repo_ids = self.rag.repo_ids(matches)
         if not repo_ids:
             return []
@@ -104,7 +335,6 @@ class ChatService:
         rows = (await self.db.execute(stmt)).all()
         by_id = {str(repo.id): (repo, profile) for repo, profile in rows}
 
-        # Map score by repo_id from matches (first occurrence)
         score_by_id: dict[str, float] = {}
         for m in matches:
             rid = (m.get("metadata") or {}).get("repo_id")
@@ -116,53 +346,26 @@ class ChatService:
             if rid not in by_id:
                 continue
             repo, profile = by_id[rid]
-            results.append({
-                "id": str(repo.id),
-                "full_name": repo.full_name,
-                "description": repo.description,
-                "language": repo.language,
-                "stars": repo.stars_count or 0,
-                "summary": profile.summary if profile else None,
-                "categories": profile.categories if profile else [],
-                "technologies": profile.technologies if profile else [],
-                "score": score_by_id.get(rid, 0.0),
-            })
+            results.append(
+                {
+                    "id": str(repo.id),
+                    "full_name": repo.full_name,
+                    "description": repo.description,
+                    "language": repo.language,
+                    "stars": repo.stars_count or 0,
+                    "summary": profile.summary if profile else None,
+                    "categories": profile.categories if profile else [],
+                    "technologies": profile.technologies if profile else [],
+                    "score": score_by_id.get(rid, 0.0),
+                }
+            )
         return results
-
-    async def list_conversations(self) -> list[dict]:
-        """Enumerate chat threads stored in Redis with a short preview."""
-        ids = await self.cache.list_conversation_ids()
-        out: list[dict] = []
-        for cid in ids:
-            history = await self.cache.get_conversation(cid)
-            if not history:
-                continue
-            first = next((m for m in history if m.get("role") == "user"), {}) or history[0]
-            last = history[-1] if history else {}
-            out.append({
-                "id": cid,
-                "first_message": (first.get("content") or "")[:120],
-                "last_role": last.get("role"),
-                "last_message_preview": (last.get("content") or "")[:120],
-                "message_count": len(history),
-            })
-        # Most recent first by sheer count → keep simple ordering
-        out.sort(key=lambda x: x["message_count"], reverse=True)
-        return out
-
-    async def get_conversation(self, conversation_id: str) -> dict:
-        history = await self.cache.get_conversation(conversation_id)
-        return {"id": conversation_id, "messages": history}
-
-    async def delete_conversation(self, conversation_id: str) -> None:
-        await self.cache.delete_conversation(conversation_id)
 
     async def suggest(
         self,
         repo_ids: list[uuid.UUID],
         goal: Optional[str] = None,
     ) -> list[dict]:
-        """Generate (and persist) 3-5 project ideas combining the given repos."""
         if not repo_ids:
             return []
 
@@ -175,7 +378,9 @@ class ChatService:
         repos_brief = [
             {
                 "name": repo.full_name,
-                "summary": (profile.summary if profile else (repo.description or "")),
+                "summary": (
+                    profile.summary if profile else (repo.description or "")
+                ),
                 "categories": profile.categories if profile else [],
                 "technologies": profile.technologies if profile else [],
                 "capabilities": profile.capabilities if profile else [],
@@ -183,7 +388,9 @@ class ChatService:
             for repo, profile in rows
         ]
 
-        user_prompt = json.dumps({"repos": repos_brief, "goal": goal}, indent=2, default=str)
+        user_prompt = json.dumps(
+            {"repos": repos_brief, "goal": goal}, indent=2, default=str
+        )
         response_text = await self.llm.complete(
             messages=[{"role": "user", "content": user_prompt}],
             system=SUGGEST_SYSTEM_PROMPT,
@@ -197,19 +404,19 @@ class ChatService:
         except json.JSONDecodeError:
             ideas = []
 
-        # Persist
         for idea in ideas:
             if not isinstance(idea, dict):
                 continue
-            self.db.add(ProjectIdea(
-                title=(idea.get("title") or "Untitled")[:500],
-                description=idea.get("description") or "",
-                repo_ids=list(repo_ids),
-                category=idea.get("category"),
-                feasibility_score=idea.get("feasibility_score"),
-                innovation_score=idea.get("innovation_score"),
-                detailed_plan=idea.get("detailed_plan"),
-            ))
+            self.db.add(
+                ProjectIdea(
+                    title=(idea.get("title") or "Untitled")[:500],
+                    description=idea.get("description") or "",
+                    repo_ids=list(repo_ids),
+                    category=idea.get("category"),
+                    feasibility_score=idea.get("feasibility_score"),
+                    innovation_score=idea.get("innovation_score"),
+                    detailed_plan=idea.get("detailed_plan"),
+                )
+            )
         await self.db.commit()
-
         return ideas

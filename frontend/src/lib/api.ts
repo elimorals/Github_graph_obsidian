@@ -28,6 +28,7 @@ import type {
   ObsidianBulkResult,
   ObsidianSyncResult,
   ConversationSummary,
+  ConversationListResponse,
   ConversationDetail,
 } from "@/types";
 
@@ -243,10 +244,15 @@ function adaptNeighbors(
 export function streamChat(
   message: string,
   conversationId?: string,
+  useRerank: boolean = true,
 ): StreamHandle {
   return streamEndpoint(
     "/api/chat",
-    { message, conversation_id: conversationId ?? null },
+    {
+      message,
+      conversation_id: conversationId ?? null,
+      use_rerank: useRerank,
+    },
     "conversation_id",
   );
 }
@@ -269,11 +275,17 @@ export async function queryRepos(
   return { results: (raw.results ?? []).map(adaptRepoNode) };
 }
 
-export async function listConversations(): Promise<ConversationSummary[]> {
-  const data = await request<{ conversations: ConversationSummary[] }>(
-    "/api/chat/conversations",
+export async function listConversations(
+  params: { search?: string; limit?: number; offset?: number } = {},
+): Promise<ConversationListResponse> {
+  const qs = new URLSearchParams();
+  if (params.search) qs.set("search", params.search);
+  if (params.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params.offset !== undefined) qs.set("offset", String(params.offset));
+  const suffix = qs.toString();
+  return request<ConversationListResponse>(
+    `/api/chat/conversations${suffix ? `?${suffix}` : ""}`,
   );
-  return data.conversations;
 }
 
 export async function getConversation(
@@ -393,6 +405,7 @@ export async function listRepos(
   if (filters.search) params.set("search", filters.search);
   if (filters.category) params.set("category", filters.category);
   if (filters.language) params.set("language", filters.language);
+  if (filters.sync_status) params.set("sync_status", filters.sync_status);
   if (filters.sort) params.set("sort", filters.sort);
   if (filters.order) params.set("order", filters.order);
   if (filters.limit !== undefined) params.set("limit", String(filters.limit));
@@ -403,6 +416,30 @@ export async function listRepos(
 
 export async function getRepoDetail(id: string): Promise<RepoDetail> {
   return request<RepoDetail>(`/api/repos/${id}`);
+}
+
+export async function reprocessRepo(
+  id: string,
+): Promise<{ status: string; id: string }> {
+  return request(`/api/repos/${id}/reprocess`, { method: "POST" });
+}
+
+export async function exportCatalogue(
+  format: "csv" | "json",
+  filters: Pick<ReposListFilters, "search" | "category" | "language"> = {},
+): Promise<Blob> {
+  const qs = new URLSearchParams();
+  qs.set("format", format);
+  if (filters.search) qs.set("search", filters.search);
+  if (filters.category) qs.set("category", filters.category);
+  if (filters.language) qs.set("language", filters.language);
+  const res = await fetch(`${API_BASE}/api/repos/export?${qs.toString()}`);
+  if (!res.ok) throw new Error(`Export failed: HTTP ${res.status}`);
+  return await res.blob();
+}
+
+export async function cancelSync(): Promise<{ status: string }> {
+  return request("/api/sync/cancel", { method: "POST" });
 }
 
 // ---------- Obsidian ----------

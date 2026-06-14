@@ -42,7 +42,7 @@ pip install -r requirements.txt
 cp ../.env.example .env
 # Edita .env con tus keys
 
-# 4. Aplicar migraciones
+# 4. Aplicar migraciones (incluye 001_initial_schema + 002_add_conversations)
 alembic upgrade head
 
 # 5. Arrancar API
@@ -145,6 +145,8 @@ alembic upgrade head
 # Sync ingestión manual (sample chico recomendado al principio)
 python -m app.worker.cli                    # incremental
 python -m app.worker.cli --full             # re-procesa todo
+python -m app.worker.cli --reconcile        # incremental + marca removed los desestrellados
+python -m app.worker.cli --full --reconcile # full + reconcile
 
 # Inspección rápida de DB
 docker compose exec postgres psql -U stargraph stargraph
